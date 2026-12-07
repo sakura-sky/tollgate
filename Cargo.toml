@@ -78,10 +78,10 @@ time = { version = "0.3.47", default-features = false, features = ["std"] }
 # `rustls-platform-verifier`, and with no explicitly configured roots the client
 # verifies against the HOST trust store rather than a bundle compiled into the
 # binary, which is what 0.12 did. That is a behaviour change and a better
-# default: trust rotates with the base image instead of requiring a rebuild, and
-# a private CA added to the image is honoured, so a TLS-inspecting egress proxy
-# works. The cost is a new dependency on the runtime image actually carrying CA
-# certificates, which distroless `cc-debian12` does.
+# default: trust comes from the base image, and a private CA added to the image
+# is honoured, so a TLS-inspecting egress proxy works. The cost is a new
+# dependency on the runtime image actually carrying CA certificates, which
+# distroless `cc-debian13` does.
 #
 # `webpki-roots` is deliberately NOT enabled. reqwest only consults it under
 # `tls_certs_only()`, which this code never calls, so adding it would be an

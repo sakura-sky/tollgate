@@ -160,6 +160,22 @@ Fixed).
   Tollgate's own parser in place of `humantime-serde`. Budget counter keys in
   Valkey, spend windows and the values sent to Postgres are unchanged, so old
   and new instances can run side by side during a rollout.
+- The Dockerfile pins its base images (`rust:1.88-slim-bookworm` and
+  `gcr.io/distroless/cc-debian13:nonroot`) and the `docker/dockerfile:1.7`
+  syntax frontend by digest as well as tag, so two builds of the same commit
+  use the same base images. Dependabot now watches the two FROM pins and
+  proposes a new distroless digest when that image is rebuilt, which is how CA
+  bundle and Debian fixes reach the runtime image. The rust builder is moved by
+  hand with the MSRV, and the syntax line is moved by hand. Rebuilding an
+  existing release no longer picks up a newer base image; to take a base-image
+  fix before the next release, move the digest in the Dockerfile you build
+  from. CI now fails if the syntax line, a FROM image or an image used by
+  `COPY --from` or `RUN --mount` has no digest.
+- The runtime image moves from Debian 12 to Debian 13:
+  `gcr.io/distroless/cc-debian13:nonroot` (was `cc-debian12`). Distroless
+  ended support for its Debian 12 images in September 2026 and no longer
+  updates them. The builder stays on `rust:1.88-slim-bookworm`; a binary built
+  against Debian 12's glibc runs on Debian 13's newer one.
 
 ### Added
 

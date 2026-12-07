@@ -54,3 +54,19 @@ updates:
     # GitHub Actions only supports a single cooldown period.
     cooldown:
       default-days: 14
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    # Docker only supports a single cooldown period, and Dependabot applies it
+    # only to images on Docker Hub: a gcr.io digest such as distroless is
+    # proposed on the next weekly run.
+    cooldown:
+      default-days: 7
+    ignore:
+      # The rust tag tracks `rust-version` in Cargo.toml and rust-toolchain.toml,
+      # so a newer toolchain is a deliberate MSRV change, not an image update.
+      # The pinned tag is no longer rebuilt upstream either, so nothing is
+      # proposed for it: its tag and digest move by hand with the MSRV.
+      - dependency-name: "rust"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
