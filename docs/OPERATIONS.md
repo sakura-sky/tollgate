@@ -464,7 +464,11 @@ The default Terraform deploys a private posture, not an open one:
   a private CA added to the image is honoured, which is what makes the Secure
   Web Proxy architecture below workable. The flip side is that an image without
   CA certificates cannot reach any provider; the distroless runtime image ships
-  them, so treat a base-image change as a change to trust.
+  them, so treat a base-image change as a change to trust. The runtime base
+  image is pinned by digest, so a CA bundle update reaches the image when that
+  pinned digest is moved, which Dependabot proposes in this repository; if you
+  build from a release, move the digest yourself to take a base-image fix
+  sooner.
 - Secrets (database URL, API-key pepper) are read from Secret Manager by
   reference and scoped to the runtime service account per-secret, not granted
   project-wide.

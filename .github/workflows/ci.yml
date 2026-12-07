@@ -148,6 +148,113 @@ jobs:
         with:
           persist-credentials: false
       - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5  # v6.0.0
+      # The syntax frontend on the Dockerfile's first line, and every image it
+      # builds FROM, copies from (`COPY --from`) or mounts (`RUN --mount` with
+      # `from=`), must carry a sha256 digest. No job here builds the image, so
+      # without this a placeholder digest would reach main and fail only at the
+      # first image build, and a new tag-only image would not be noticed at
+      # all. Lines are joined as BuildKit joins them: a comment line never
+      # continues a line and is dropped inside one, a blank line inside a
+      # continuation is dropped, and words are separated by spaces or tabs,
+      # ignoring any at the start of the joined line. A FROM that names an
+      # earlier stage, such as `FROM chef AS planner`, is skipped; a name used
+      # before its stage is defined is checked as an image, because that is
+      # what BuildKit pulls. A `--from` or `from=` that names any stage is
+      # skipped, and so is a `COPY --from` number below the count of FROM
+      # lines, which BuildKit reads as a stage index. Any other `--from` or
+      # `from=` value, including any other number, is checked as an image.
+      # `FROM scratch` is refused like any other image without a digest.
+      # Whatever the step does not read is refused rather than guessed at:
+      # characters other than printable ASCII and tab, an escape directive, a
+      # heredoc (`<<`), a quote or backslash in a `FROM`, `COPY` or `RUN` flag,
+      # and a file that ends inside a continuation. If awk itself fails, the
+      # step fails. The step also fails if it finds no external FROM image at
+      # all, so a moved or emptied Dockerfile cannot pass by leaving nothing to
+      # check.
+      #
+      # `!cancelled()` runs this step even when the REUSE check above fails, so
+      # both results show in one run. Plain bash and awk, with the digest
+      # pattern matched in bash: no action to pin.
+      - name: Dockerfile images pinned by digest
+        if: ${{ !cancelled() }}
+        run: |
+          f=Dockerfile; fail=0; checked=0
+          if ! head -n1 "$f" | tr -d '\r' | grep -qE '^# syntax=[^ ]+@sha256:[0-9a-f]{64}$'; then
+            echo "::error file=$f,line=1::syntax frontend is not pinned by digest"
+            fail=1
+          fi
+          t=$(mktemp)
+          if ! LC_ALL=C awk '
+            { sub(/\r$/, "") }
+            /\r/ || /[^\t -~]/ { print NR "\tbad\tcharacter this check does not read (only printable ASCII and tab)"; next }
+            !cont && tolower($0) ~ /^[ \t]*#[ \t]*escape[ \t]*=/ { print NR "\tbad\tescape directive is not supported by this check"; next }
+            $0 ~ /^[ \t]*#/ { next }
+            cont && $0 ~ /^[ \t]*$/ { next }
+            {
+              piece = $0
+              if (!cont) { sub(/^[ \t]+/, "", piece); start = NR; line = "" }
+              if (piece ~ /[^\\]\\[ \t]*$/ || piece ~ /^\\[ \t]*$/) { sub(/\\[ \t]*$/, "", piece); line = line piece; cont = 1; next }
+              line = line piece; cont = 0
+            }
+            line ~ /<</ { print start "\tbad\theredoc (<<) is not supported by this check"; next }
+            {
+              sub(/^[ \t]+/, "", line)
+              k = split(line, w, /[ \t]+/); op = toupper(w[1])
+              if (op == "FROM") {
+                nfrom++; img = ""
+                for (i = 2; i <= k; i++) {
+                  if (w[i] !~ /^--/) { img = w[i]; break }
+                  if (w[i] ~ /["\047\\]/) print start "\tbad\tquote or backslash in a flag is not supported by this check"
+                }
+                name = (i + 2 <= k && tolower(w[i + 1]) == "as") ? tolower(w[i + 2]) : ""
+                if (!(img in stage)) print start "\timg\t" img
+                if (name != "") stage[name] = 1
+              } else if (op == "COPY" || op == "RUN") {
+                for (i = 2; i <= k && w[i] ~ /^--/; i++) {
+                  v = w[i]; src = ""
+                  if (v ~ /["\047\\]/) { print start "\tbad\tquote or backslash in a flag is not supported by this check"; continue }
+                  if (op == "COPY" && tolower(v) ~ /^--from=/) src = substr(v, 8)
+                  if (op == "RUN" && tolower(v) ~ /^--mount=/) {
+                    m = split(substr(v, 9), o, ",")
+                    for (j = 1; j <= m; j++) if (tolower(o[j]) ~ /^from=/) src = substr(o[j], 6)
+                  }
+                  if (src != "") { nref++; rl[nref] = start; rv[nref] = src; rk[nref] = op }
+                }
+              }
+            }
+            END {
+              if (cont) print start "\tbad\tfile ends inside a continuation"
+              for (r = 1; r <= nref; r++)
+                if (!(tolower(rv[r]) in stage) && !(rk[r] == "COPY" && rv[r] ~ /^[0-9]+$/ && rv[r] + 0 < nfrom)) print rl[r] "\tref\t" rv[r]
+            }
+          ' "$f" > "$t"; then
+            echo "::error file=$f::awk failed, so the file was not checked"
+            fail=1
+          fi
+          while IFS=$'\t' read -r n kind val; do
+            case "$kind" in
+              img)
+                checked=$((checked + 1))
+                if [[ ! "$val" =~ @sha256:[0-9a-f]{64}$ ]]; then
+                  echo "::error file=$f,line=$n::${val:-FROM with no image} is not pinned by digest"
+                  fail=1
+                fi ;;
+              ref)
+                if [[ ! "$val" =~ @sha256:[0-9a-f]{64}$ ]]; then
+                  echo "::error file=$f,line=$n::${val:-empty source} is not a stage and is not pinned by digest"
+                  fail=1
+                fi ;;
+              *)
+                echo "::error file=$f,line=$n::$val"
+                fail=1 ;;
+            esac
+          done < "$t"
+          rm -f "$t"
+          if [ "$checked" -eq 0 ]; then
+            echo "::error file=$f::no external FROM image found, so nothing was checked"
+            fail=1
+          fi
+          exit "$fail"
 
   audit:
     name: cargo audit (advisories)

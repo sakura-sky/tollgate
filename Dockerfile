@@ -1,20 +1,36 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Andrew Stevens
+
+# The syntax line above is pinned by tag and digest as well. Dependabot does
+# not update it, so move its digest by hand.
 
 # ---------- Stage 1: planner ----------
 # cargo-chef computes a recipe so the dependency build can be cached
 # independently of the application source.
 #
-# Pinned by tag, not by digest. A tag moves, so this build is only as
-# reproducible as whatever `rust:1.88-slim-bookworm` points at today; a digest
-# pin would fix that but has to be re-pinned by hand for every patch release of
-# the base image. Tag for now, deliberately, and the lockfile plus --locked
-# carry the reproducibility that actually affects the binary.
+# Pinned by tag and digest. The digest fixes the exact image, so a tag that is
+# moved upstream cannot change what this stage builds with; the tag stays so the
+# version is readable, but the builder ignores it when a digest is present.
+# Change the two together, and use the digest of the multi-platform index (the
+# one `docker buildx imagetools inspect` prints as Digest), not that of a
+# single-platform manifest.
 #
 # The tag must track `rust-version` in Cargo.toml. Building the MSRV crate on
 # an older toolchain than the manifest demands fails late and confusingly.
-FROM rust:1.88-slim-bookworm AS chef
+# Upstream stops rebuilding a Rust tag once a newer release is out, so
+# Dependabot proposes nothing for this one: move its tag and digest by hand
+# when `rust-version` moves.
+#
+# The builder stays on Debian 12 while the runtime image below is Debian 13.
+# A binary linked against an older glibc runs on a newer one, so a binary
+# built here runs on Debian 13; the reverse is not guaranteed.
+#
+# Pinning covers the base images and the syntax frontend. Still taken by
+# version or at build time: the builder's apt packages, cargo-chef from
+# crates.io, the BuildKit that runs the build, and the step images in
+# cloudbuild.yaml. A digest fixes what an image contains, not who published it.
+FROM rust:1.88-slim-bookworm@sha256:38bc5a86d998772d4aec2348656ed21438d20fcdce2795b56ca434cf21430d89 AS chef
 RUN cargo install cargo-chef --locked --version 0.1.71
 WORKDIR /app
 
@@ -62,11 +78,12 @@ RUN cargo build --release --locked --bin tollgate
 # Distroless cc gives us libc + ca-certificates without a shell or package
 # manager. Non-root by default; read-only filesystem friendly.
 #
-# Tag-pinned, with the same trade-off as the builder base above: `:nonroot`
-# moves as distroless rebuilds, so this is not a reproducible pin. Moving to a
-# digest would fix the image exactly, at the cost of hand-updating it to pick
-# up base-image CVE fixes.
-FROM gcr.io/distroless/cc-debian12:nonroot
+# Pinned by tag and digest, as the builder base above. The digest does not
+# follow later rebuilds of `:nonroot`: a base-image security fix reaches this
+# image only when the digest here is moved to a rebuilt image, and rebuilding
+# an existing release does not pick one up. Dependabot proposes that move when
+# the tag is rebuilt.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 
 # Version and revision come from the build, because the image cannot know them
 # on its own. Defaults are deliberately not-a-real-version: an image labelled
