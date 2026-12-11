@@ -78,7 +78,7 @@ resource "google_cloud_run_v2_service" "gateway" {
         name = "TOLLGATE_REDIS__URL"
         value = format(
           "redis://%s:6379",
-          google_memorystore_instance.cache.endpoints[0].connections[0].psc_auto_connection[0].ip_address,
+          local.valkey_primary_addresses[0],
         )
       }
 
@@ -136,6 +136,13 @@ resource "google_cloud_run_v2_service" "gateway" {
     google_secret_manager_secret_iam_member.db_url_accessor,
     google_secret_manager_secret_iam_member.api_key_pepper_accessor,
   ]
+
+  lifecycle {
+    precondition {
+      condition     = length(local.valkey_primary_addresses) == 1
+      error_message = "Expected exactly one primary endpoint on the Memorystore for Valkey instance."
+    }
+  }
 }
 
 resource "google_cloud_run_v2_service_iam_member" "public" {

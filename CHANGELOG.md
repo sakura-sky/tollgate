@@ -10,8 +10,8 @@ Notable changes per release.
 ## Unreleased
 
 Authentication before anything else, a key store that fails as a `503`
-rather than a wave of `401`s, and provider errors that no longer reach clients
-verbatim.
+rather than a wave of `401`s, provider errors that no longer reach clients
+verbatim, and a Terraform-built Valkey that budget enforcement can use.
 
 Upgrading: `serve` now refuses `TOLLGATE_DATABASE__MAX_CONNECTIONS` below 4, an
 `ACQUIRE_TIMEOUT` outside 1 ms to 2147483647 ms, and a Postgres connection that
@@ -31,6 +31,25 @@ settings take one whole number and one unit (both in Changed). A custom
 OpenAI-compatible upstream whose `2xx` carries no positive integer
 `prompt_tokens` is now charged each such request's full reservation (see
 Fixed).
+
+The Terraform module now creates Memorystore for Valkey with cluster mode
+disabled (see Fixed). The mode is fixed at creation, so `terraform apply`
+deletes the existing instance and creates a new one, possibly at a new address,
+then updates Cloud Run to point at it. Apply the module and the new image in
+the same `terraform apply`, in a quiet window; the module now needs version
+6.37 or later of the `hashicorp/google` provider (see Changed), so if your own
+lock file selects an older one, run `terraform init -upgrade` first. Until it
+finishes, which took about 18 minutes in testing, budgeted requests answer
+`503`; that includes single-budget requests on v0.2.0 or earlier, which work
+against a cluster-mode instance today. A gateway instance that starts during
+that time cannot reach Valkey and does not boot, so with
+`cloud_run_min_instances = 0`, requests that need a new instance fail until the
+apply completes. The new instance starts empty: `serve` rebuilds every counter
+from the Postgres ledger at startup, and reservations in flight during the
+switch are lost. If the new image is deployed before the instance is replaced,
+the new revision fails its startup probe and does not take traffic. `serve` now
+refuses to start against any Valkey that rejects a script touching two keys
+with `CROSSSLOT`, or that fails that check for another reason (see Changed).
 
 ### Security
 
@@ -198,6 +217,14 @@ Fixed).
 
 ### Fixed
 
+- The Terraform module created Memorystore for Valkey in cluster mode, which
+  refuses any script whose keys sit in different hash slots, even with a single
+  shard. Budgeted requests matching more than one budget have answered `503`
+  on such an instance since v0.0.1, and every budgeted request has since
+  v0.2.2, when each counter gained a second key. The module now sets
+  `mode = "CLUSTER_DISABLED"`, and picks the instance's primary address by its
+  connection type rather than by its position in the list, failing the apply
+  unless exactly one primary is found.
 - A key store that cannot answer (Postgres down, the lookup pool exhausted, a
   lookup over its deadline) is a `503` with `x-tollgate-reason: backend_error`,
   not a `401`. A lookup that hit a schema mismatch is the same `503` rather than
@@ -243,6 +270,23 @@ Fixed).
 
 ### Changed
 
+- The Terraform module needs version 6.37 or later of the `hashicorp/google`
+  provider, up from 6.24. It now asks for the Memorystore endpoints with
+  `desired_auto_created_endpoints` in place of the deprecated
+  `desired_psc_auto_connections`, which on a cluster-mode-disabled instance
+  makes every `terraform plan` propose replacing the instance. The lock file
+  already selects 6.50.0.
+- `serve` refuses to start against a Valkey that rejects a script touching two
+  keys, which is what a server in cluster mode does, and says so. A server that
+  gives a reply only a cluster sends (`CLUSTERDOWN`, `TRYAGAIN`) is refused the
+  same way. Any other failure of that startup check also stops `serve`, with the
+  server's error, except that a server that is loading its data, running a long
+  script, not answering in time, or is a replica that has lost its primary gets
+  about 15 seconds to recover first. A server you run yourself in cluster mode,
+  or one that cannot run scripts, is now refused at boot instead of answering
+  `503` to every budgeted request. The check uses the keys `tollgate:probe:a`
+  and `tollgate:probe:b`, so a Valkey ACL user needs access to them (a
+  `~tollgate:*` key pattern covers them).
 - Breaking: duration settings (`TOLLGATE_HTTP__REQUEST_TIMEOUT`,
   `TOLLGATE_HTTP__SHUTDOWN_GRACE`, `TOLLGATE_DATABASE__ACQUIRE_TIMEOUT`,
   `TOLLGATE_RELOAD__INTERVAL`, `TOLLGATE_RETENTION__WINDOW`,

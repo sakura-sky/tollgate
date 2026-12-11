@@ -77,10 +77,30 @@ TOLLGATE_TEST_REDIS_URL=redis://127.0.0.1:23379 \
   cargo test --lib redis_live -- --ignored --test-threads=1
 ```
 
-CI fails if fewer than 12 of them run, so a battery that silently stops being
+CI fails if fewer than 17 of them run, so a battery that silently stops being
 collected is caught rather than reported as green. Deleting one of these tests
 therefore means lowering that floor in the workflow, which is a decision to make
 on purpose rather than a side effect.
+
+The `startup_check` tests in that battery block the server for a few seconds,
+change its `busy-reply-threshold` and add then delete an ACL user, so stop
+anything else using that Valkey first.
+
+A second set checks that the startup check `serve` runs refuses a Valkey running
+in cluster mode, and that such a server really does refuse the reserve script.
+It needs a one-node cluster holding every slot:
+
+```bash
+docker run -d --name valkey-cluster -p 127.0.0.1:23380:23380 valkey/valkey:8-alpine \
+  valkey-server --port 23380 --cluster-enabled yes
+docker exec valkey-cluster valkey-cli -p 23380 cluster addslotsrange 0 16383
+# wait until `docker exec valkey-cluster valkey-cli -p 23380 cluster info`
+# shows cluster_state:ok, which takes a second or two
+TOLLGATE_TEST_REDIS_CLUSTER_URL=redis://127.0.0.1:23380 \
+  cargo test --lib redis_cluster_mode_live -- --ignored --test-threads=1
+```
+
+CI runs it in the same job with a floor of 2.
 
 The second gate is the advisory audit:
 

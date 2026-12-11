@@ -1062,6 +1062,115 @@ pub async fn reconcile_counters(
     Ok(restored)
 }
 
+/// Two keys that a Valkey cluster places in different hash slots (6922 and
+/// 11113), used by the boot probe in [`connect_valkey`].
+const PROBE_KEYS: [&str; 2] = ["tollgate:probe:a", "tollgate:probe:b"];
+
+/// Why `serve` stops when its Valkey server answers like a cluster.
+pub const CLUSTER_MODE_REFUSAL: &str = "Valkey at TOLLGATE_REDIS__URL runs in \
+     cluster mode: it refused a script that touches two keys (CROSSSLOT), or gave \
+     another reply only a cluster sends (CLUSTERDOWN, TRYAGAIN). Tollgate's budget \
+     scripts touch several keys at once and need a server with cluster mode \
+     disabled. On Memorystore for Valkey, create the instance with cluster mode \
+     disabled (the Terraform module does).";
+
+/// True for the replies only a server in cluster mode gives: keys in different
+/// slots (CROSSSLOT), slots not served (CLUSTERDOWN), or a slot being moved
+/// (TRYAGAIN).
+fn is_cluster_reply(e: &redis::RedisError) -> bool {
+    use redis::{ErrorKind, ServerErrorKind};
+    matches!(
+        e.kind(),
+        ErrorKind::Server(
+            ServerErrorKind::CrossSlot | ServerErrorKind::ClusterDown | ServerErrorKind::TryAgain
+        )
+    )
+}
+
+/// How long the startup check keeps retrying while Valkey reports a temporary
+/// state, and how often. Cloud Run's startup probe in the Terraform module
+/// allows about 31 s, so this leaves room for the rest of startup.
+const PROBE_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(15);
+const PROBE_RETRY_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// True while a server is briefly unable to run scripts: it is loading its
+/// data (LOADING), running a long script (BUSY, or no answer in time, since a
+/// busy server stays silent until its busy threshold), or it is a replica that
+/// has lost its primary (MASTERDOWN). The startup check waits these out; any
+/// other error stops it at once.
+fn is_transient(e: &redis::RedisError) -> bool {
+    use redis::{ErrorKind, ServerErrorKind};
+    matches!(
+        e.kind(),
+        ErrorKind::Server(ServerErrorKind::BusyLoading | ServerErrorKind::MasterDown)
+    ) || e.code() == Some("BUSY")
+        || e.is_timeout()
+}
+
+/// Connects to Valkey and checks that it runs a script touching two keys, as
+/// every budget script does.
+///
+/// A server in cluster mode refuses such scripts with CROSSSLOT, so without
+/// this check the gateway would start and then answer every budgeted request
+/// with 503. The probe is sent the way the budget scripts are (`EVALSHA`, with
+/// `SCRIPT LOAD` the first time), so it needs the same commands, plus key
+/// access to `tollgate:probe:*`. It writes no keys; it adds one entry to the
+/// script cache.
+///
+/// This detects cluster mode only. It does not prove the server accepts
+/// writes: a read-only replica passes it.
+///
+/// While the server reports a temporary state (see [`is_transient`]) the check
+/// waits 500 ms and tries again, for about 15 s, then gives up.
+///
+/// # Errors
+/// Fails if the connection fails, if the server refuses the probe because it
+/// runs in cluster mode ([`CLUSTER_MODE_REFUSAL`]), if a temporary state lasts
+/// longer than the retry window, or if the probe fails for any other reason.
+/// The URL is never included, since it can carry a password.
+pub async fn connect_valkey(client: redis::Client) -> anyhow::Result<ConnectionManager> {
+    use anyhow::Context as _;
+
+    let mut conn = ConnectionManager::new(client)
+        .await
+        .context("connecting to Redis")?;
+    check_runs_multi_key_scripts(&mut conn, PROBE_RETRY_FOR).await?;
+    Ok(conn)
+}
+
+/// The startup check itself, with the retry window as a parameter so tests can
+/// shorten it.
+async fn check_runs_multi_key_scripts(
+    conn: &mut ConnectionManager,
+    retry_for: std::time::Duration,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let deadline = tokio::time::Instant::now() + retry_for;
+    loop {
+        let probe: redis::RedisResult<i64> = redis::Script::new("return 1")
+            .key(PROBE_KEYS[0])
+            .key(PROBE_KEYS[1])
+            .invoke_async(conn)
+            .await;
+        match probe {
+            Ok(1) => return Ok(()),
+            Ok(other) => anyhow::bail!(
+                "Valkey answered {other} to a script that returns 1; check TOLLGATE_REDIS__URL"
+            ),
+            Err(e) if is_cluster_reply(&e) => anyhow::bail!(CLUSTER_MODE_REFUSAL),
+            Err(e) if is_transient(&e) && tokio::time::Instant::now() < deadline => {
+                tracing::warn!(error = %e, "Valkey is not ready to run scripts yet; retrying");
+                tokio::time::sleep(PROBE_RETRY_EVERY).await;
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e))
+                    .context("checking that Valkey runs scripts touching several keys");
+            }
+        }
+    }
+}
+
 /// Enforcement tests against a REAL Valkey/Redis.
 ///
 /// These exist because the ordinary unit suite uses an in-memory budget backend
@@ -1079,6 +1188,10 @@ pub async fn reconcile_counters(
 ///
 /// Run the whole file on the CURRENT redis version and again on the candidate,
 /// and compare. A behavioural difference is a finding to explain before merge.
+///
+/// The `startup_check_*` tests change `busy-reply-threshold`, block the server
+/// for a few seconds and add then delete an ACL user, so do not point them at
+/// a server anything else is using.
 #[cfg(test)]
 mod redis_live_tests {
     use super::*;
@@ -1683,11 +1796,371 @@ mod redis_live_tests {
             );
         }
     }
+
+    /// The boot probe accepts a server with cluster mode disabled. Control for
+    /// `redis_cluster_mode_live_tests::cluster_mode_server_is_refused`.
+    #[tokio::test]
+    #[ignore = "needs a live Valkey; see module docs"]
+    async fn standalone_server_passes_the_probe() {
+        let url = url().expect("TOLLGATE_TEST_REDIS_URL must be set for these tests");
+        let client = redis::Client::open(url).expect("redis url parses");
+        connect_valkey(client)
+            .await
+            .expect("a server with cluster mode disabled passes the probe");
+    }
+
+    /// Keeps the server busy for about `millis`: sets its busy threshold to
+    /// `threshold_ms` (it stays silent to other clients until then, and answers
+    /// BUSY after), runs a script that loops forever and writes nothing (so it
+    /// can be killed), and sends SCRIPT KILL after `millis` until it lands. A
+    /// script cannot time itself, since TIME is fixed for the whole script.
+    /// Returns the killer task and the previous threshold, which the caller
+    /// restores.
+    async fn hold_server_busy(
+        threshold_ms: u64,
+        millis: u64,
+    ) -> (tokio::task::JoinHandle<()>, String) {
+        let url = url().expect("TOLLGATE_TEST_REDIS_URL must be set for these tests");
+        let client = redis::Client::open(url).expect("redis url parses");
+        let mut admin = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("valkey reachable");
+        let old: Vec<String> = redis::cmd("CONFIG")
+            .arg("GET")
+            .arg("busy-reply-threshold")
+            .query_async(&mut admin)
+            .await
+            .expect("CONFIG GET works");
+        let () = redis::cmd("CONFIG")
+            .arg("SET")
+            .arg("busy-reply-threshold")
+            .arg(threshold_ms)
+            .query_async(&mut admin)
+            .await
+            .expect("CONFIG SET works");
+        let mut busy = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("valkey reachable");
+        // The reply never comes back in time and is not needed.
+        tokio::spawn(async move {
+            let _: redis::RedisResult<i64> = redis::cmd("EVAL")
+                .arg("while true do end")
+                .arg(0)
+                .query_async(&mut busy)
+                .await;
+        });
+        let killer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+            // Until the threshold passes the server does not answer, so a
+            // SCRIPT KILL can time out; keep sending it until it lands, or
+            // the script is already gone (NOTBUSY).
+            for _ in 0..100 {
+                let r: redis::RedisResult<()> = redis::cmd("SCRIPT")
+                    .arg("KILL")
+                    .query_async(&mut admin)
+                    .await;
+                match r {
+                    Ok(()) => return,
+                    Err(e) if e.code() == Some("NOTBUSY") => return,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+                }
+            }
+            panic!("SCRIPT KILL never landed; kill the script by hand");
+        });
+        // Let the script start before the caller probes.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        (killer, old[1].clone())
+    }
+
+    /// SCRIPT KILL is acknowledged a moment before the script stops, so the
+    /// server can still answer BUSY here; keep trying until it does not.
+    async fn restore_busy_threshold(old: &str) {
+        let url = url().expect("TOLLGATE_TEST_REDIS_URL must be set for these tests");
+        let client = redis::Client::open(url).expect("redis url parses");
+        let mut admin = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("valkey reachable");
+        for _ in 0..50 {
+            let r: redis::RedisResult<()> = redis::cmd("CONFIG")
+                .arg("SET")
+                .arg("busy-reply-threshold")
+                .arg(old)
+                .query_async(&mut admin)
+                .await;
+            match r {
+                Ok(()) => return,
+                Err(e) if e.code() == Some("BUSY") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("restoring busy-reply-threshold failed: {e}"),
+            }
+        }
+        panic!("server still busy; restore busy-reply-threshold to {old} by hand");
+    }
+
+    /// A server busy for a moment is waited out, not treated as a failure.
+    #[tokio::test]
+    #[ignore = "needs a live Valkey; see module docs"]
+    async fn startup_check_waits_out_a_busy_server() {
+        let (_, mut conn) = backend(vec![]).await;
+        let (killer, old) = hold_server_busy(100, 2_000).await;
+        let started = std::time::Instant::now();
+        let result =
+            check_runs_multi_key_scripts(&mut conn, std::time::Duration::from_secs(10)).await;
+        let waited = started.elapsed();
+        killer.await.expect("SCRIPT KILL task ends");
+        restore_busy_threshold(&old).await;
+        result.expect("the check passes once the server is free");
+        assert!(
+            waited >= std::time::Duration::from_millis(1_000),
+            "the check passed after {waited:?}, while the server was still busy"
+        );
+    }
+
+    /// With a realistic busy threshold the server first says nothing, so the
+    /// client times out, then answers BUSY. Both are waited out.
+    #[tokio::test]
+    #[ignore = "needs a live Valkey; see module docs"]
+    async fn startup_check_waits_out_a_server_that_is_silent_then_busy() {
+        let (_, mut conn) = backend(vec![]).await;
+        let (killer, old) = hold_server_busy(1_500, 3_000).await;
+        let started = std::time::Instant::now();
+        let result =
+            check_runs_multi_key_scripts(&mut conn, std::time::Duration::from_secs(10)).await;
+        let waited = started.elapsed();
+        killer.await.expect("SCRIPT KILL task ends");
+        restore_busy_threshold(&old).await;
+        result.expect("the check passes once the server is free");
+        assert!(
+            waited >= std::time::Duration::from_millis(2_000),
+            "the check passed after {waited:?}, while the server was still busy"
+        );
+    }
+
+    /// Control for the tests above: a busy state that outlasts the retry window
+    /// fails the check with the server's BUSY reply.
+    #[tokio::test]
+    #[ignore = "needs a live Valkey; see module docs"]
+    async fn startup_check_gives_up_when_the_server_stays_busy() {
+        let (_, mut conn) = backend(vec![]).await;
+        let (killer, old) = hold_server_busy(100, 3_000).await;
+        let result =
+            check_runs_multi_key_scripts(&mut conn, std::time::Duration::from_secs(1)).await;
+        killer.await.expect("SCRIPT KILL task ends");
+        restore_busy_threshold(&old).await;
+        let err = result.expect_err("a server busy past the window must fail the check");
+        assert!(
+            format!("{err:#}").contains("BUSY"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// A lasting error is not retried: a user without access to the probe keys
+    /// fails the check at once, well inside the retry window.
+    #[tokio::test]
+    #[ignore = "needs a live Valkey; see module docs"]
+    async fn startup_check_does_not_retry_a_lasting_error() {
+        const USER: &str = "tollgate-test-noprobe";
+        let (_, mut admin) = backend(vec![]).await;
+        let () = redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(USER)
+            .arg("reset")
+            .arg("on")
+            .arg(">tollgate-test-noprobe-pw")
+            .arg("~tollgate:global*")
+            .arg("+@all")
+            .arg("-@dangerous")
+            .query_async(&mut admin)
+            .await
+            .expect("ACL SETUSER works");
+        let (_, mut conn) = backend(vec![]).await;
+        let auth: redis::RedisResult<()> = redis::cmd("AUTH")
+            .arg(USER)
+            .arg("tollgate-test-noprobe-pw")
+            .query_async(&mut conn)
+            .await;
+        if let Err(e) = auth {
+            let _: redis::RedisResult<i64> = redis::cmd("ACL")
+                .arg("DELUSER")
+                .arg(USER)
+                .query_async(&mut admin)
+                .await;
+            panic!("AUTH as the restricted user failed: {e}");
+        }
+        let started = std::time::Instant::now();
+        let result =
+            check_runs_multi_key_scripts(&mut conn, std::time::Duration::from_secs(10)).await;
+        let waited = started.elapsed();
+        let _: i64 = redis::cmd("ACL")
+            .arg("DELUSER")
+            .arg(USER)
+            .query_async(&mut admin)
+            .await
+            .expect("ACL DELUSER works");
+        let err = result.expect_err("a user without access to the probe keys must fail");
+        assert!(
+            format!("{err:#}").contains("NoPerm"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(1),
+            "a lasting error was retried for {waited:?}"
+        );
+    }
+}
+
+/// Tests against a REAL Valkey running in cluster mode.
+///
+/// Ignored by default because they need a server. Start a one-node cluster
+/// and run them with:
+///
+/// ```text
+/// docker run -d --name valkey-cluster -p 127.0.0.1:23380:23380 valkey/valkey:8-alpine \
+///     valkey-server --port 23380 --cluster-enabled yes
+/// docker exec valkey-cluster valkey-cli -p 23380 CLUSTER ADDSLOTSRANGE 0 16383
+/// TOLLGATE_TEST_REDIS_CLUSTER_URL=redis://127.0.0.1:23380 cargo test --lib redis_cluster_mode_live -- --ignored --test-threads=1
+/// ```
+///
+/// Wait for `CLUSTER INFO` to show `cluster_state:ok` before running them.
+#[cfg(test)]
+mod redis_cluster_mode_live_tests {
+    use super::*;
+    use crate::budget::{Period, Scope};
+
+    fn client() -> redis::Client {
+        let url = std::env::var("TOLLGATE_TEST_REDIS_CLUSTER_URL")
+            .expect("TOLLGATE_TEST_REDIS_CLUSTER_URL must be set for these tests");
+        redis::Client::open(url).expect("redis url parses")
+    }
+
+    struct ZeroLedger;
+
+    #[async_trait]
+    impl SpendLedger for ZeroLedger {
+        async fn spent_micros(&self, _b: &Budget, _now: UtcDateTime) -> Result<i64, String> {
+            Ok(0)
+        }
+    }
+
+    /// The startup check that `serve` runs refuses a server in cluster mode,
+    /// naming the cause.
+    #[tokio::test]
+    #[ignore = "needs a live Valkey in cluster mode; see module docs"]
+    async fn cluster_mode_server_is_refused() {
+        let err = connect_valkey(client())
+            .await
+            .expect_err("a server in cluster mode must be refused");
+        assert_eq!(err.to_string(), CLUSTER_MODE_REFUSAL);
+    }
+
+    /// Control for the test above: the same server really does refuse the
+    /// reserve script for a request that matches two budgets, so the refusal
+    /// is not tested against a server that would have worked.
+    #[tokio::test]
+    #[ignore = "needs a live Valkey in cluster mode; see module docs"]
+    async fn cluster_mode_server_refuses_the_reserve_script() {
+        let conn = ConnectionManager::new(client())
+            .await
+            .expect("valkey reachable");
+        let budgets = vec![
+            Budget {
+                scope: Scope::Global,
+                period: Period::Monthly,
+                limit_micros: 1_000_000,
+                hard_stop: true,
+            },
+            Budget {
+                scope: Scope::ApiKey("cluster-a".to_owned()),
+                period: Period::Monthly,
+                limit_micros: 500_000,
+                hard_stop: true,
+            },
+        ];
+        let be = RedisBudgetBackend::new(conn, budgets, Arc::new(ZeroLedger));
+        let ctx = RequestCtx {
+            key_id: "cluster-a",
+            provider: "mock",
+            model: "m",
+        };
+        match be.reserve(&ctx, 1_000).await {
+            Err(ReserveError::Backend(msg)) => {
+                assert!(msg.contains("CrossSlot"), "unexpected backend error: {msg}");
+            }
+            Err(other) => panic!("expected a CrossSlot backend error, got {other:?}"),
+            Ok(_) => panic!("a cluster-mode server ran a script across two slots"),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cluster_only_replies_are_recognised() {
+        for kind in [
+            redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot),
+            redis::ErrorKind::Server(redis::ServerErrorKind::ClusterDown),
+            redis::ErrorKind::Server(redis::ServerErrorKind::TryAgain),
+        ] {
+            let e = redis::RedisError::from((kind, "cluster reply"));
+            assert!(is_cluster_reply(&e), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn other_valkey_errors_are_not_taken_for_cluster_mode() {
+        for kind in [
+            redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
+            redis::ErrorKind::Server(redis::ServerErrorKind::BusyLoading),
+            redis::ErrorKind::Server(redis::ServerErrorKind::MasterDown),
+            redis::ErrorKind::Io,
+            redis::ErrorKind::AuthenticationFailed,
+        ] {
+            let e = redis::RedisError::from((kind, "refused"));
+            assert!(!is_cluster_reply(&e), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn temporary_server_states_are_retried() {
+        for kind in [
+            redis::ErrorKind::Server(redis::ServerErrorKind::BusyLoading),
+            redis::ErrorKind::Server(redis::ServerErrorKind::MasterDown),
+        ] {
+            let e = redis::RedisError::from((kind, "not now"));
+            assert!(is_transient(&e), "{kind:?}");
+        }
+        let timed_out = redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        assert!(is_transient(&timed_out));
+    }
+
+    #[test]
+    fn lasting_errors_are_not_retried() {
+        for kind in [
+            redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot),
+            redis::ErrorKind::Server(redis::ServerErrorKind::ClusterDown),
+            redis::ErrorKind::Server(redis::ServerErrorKind::TryAgain),
+            redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
+            redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly),
+            redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
+            redis::ErrorKind::Io,
+            redis::ErrorKind::AuthenticationFailed,
+        ] {
+            let e = redis::RedisError::from((kind, "refused"));
+            assert!(!is_transient(&e), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn probe_keys_are_distinct() {
+        // The probe proves nothing if both keys are the same key.
+        assert_ne!(PROBE_KEYS[0], PROBE_KEYS[1]);
+    }
 
     fn at(y: i32, m: u8, d: u8, h: u8) -> UtcDateTime {
         at_ns(y, m, d, h, 0, 0, 0)
