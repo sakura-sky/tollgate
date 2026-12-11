@@ -17,8 +17,13 @@ output "cloud_sql_instance" {
 }
 
 output "valkey_endpoint" {
-  value       = google_memorystore_instance.cache.endpoints[0].connections[0].psc_auto_connection[0].ip_address
-  description = "Memorystore for Valkey private PSC endpoint address."
+  value       = length(local.valkey_primary_addresses) == 1 ? local.valkey_primary_addresses[0] : null
+  description = "Memorystore for Valkey primary endpoint address (Private Service Connect)."
+
+  precondition {
+    condition     = length(local.valkey_primary_addresses) == 1
+    error_message = "Expected exactly one primary endpoint on the Memorystore for Valkey instance."
+  }
 }
 
 output "runtime_service_account" {

@@ -37,10 +37,12 @@ concurrency:
 # version in a trailing comment so the pin stays readable. Dependabot's
 # github-actions ecosystem (.github/dependabot.yml) proposes updates to them.
 #
-# Pinning covers the actions only. Still taken by tag or version range: the
-# container images (valkey/valkey:8-alpine below, and fsfe/reuse:6, which
-# fsfe/reuse-action's Dockerfile builds FROM), the runner image
-# (ubuntu-latest), the Rust toolchains, and cargo-audit's version range.
+# The Valkey image in the enforcement job is pinned by index digest, with its
+# tag and the date it was resolved in a trailing comment. Nothing in this
+# repository updates it, so it moves by hand, in both places it appears. Still
+# taken by tag or version range: fsfe/reuse:6 (which fsfe/reuse-action's
+# Dockerfile builds FROM), the runner image (ubuntu-latest), the Rust
+# toolchains, and cargo-audit's version range.
 jobs:
   rust:
     name: fmt / clippy / test
@@ -86,7 +88,7 @@ jobs:
     # developer without one is not blocked.
     services:
       valkey:
-        image: valkey/valkey:8-alpine
+        image: valkey/valkey:8-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f  # 8-alpine, resolved 2026-12-09
         ports:
           - 6379:6379
         # Do not start the suite against a server that is not accepting
@@ -133,8 +135,60 @@ jobs:
           # diagnostic below would never print.
           ran=$(grep -oP '^test result: ok\. \K[0-9]+' enforcement.log | head -1 || true)
           echo "enforcement tests run: ${ran:-0}"
-          if [ "${ran:-0}" -lt 12 ]; then
-            echo "::error::expected at least 12 enforcement tests, ran ${ran:-0}."
+          if [ "${ran:-0}" -lt 17 ]; then
+            echo "::error::expected at least 17 enforcement tests, ran ${ran:-0}."
+            echo "::error::If tests were removed on purpose, lower this floor deliberately."
+            exit 1
+          fi
+
+      # A second Valkey, this one in cluster mode, to check that the startup
+      # check refuses it. The same image as the service container above, so
+      # both test sets run against one server build. One node holding
+      # every slot is enough: a cluster refuses a script whose keys sit in
+      # different slots even when one node owns them all.
+      #
+      # The commands run inside the container, so the step does not depend on
+      # the runner having valkey-cli. Until the slots are assigned the cluster
+      # answers CLUSTERDOWN rather than CROSSSLOT; waiting for cluster_state:ok
+      # is a margin on top of that, with a deadline so a slow runner fails the
+      # step instead of hanging the job.
+      - name: Start a cluster-mode Valkey
+        run: |
+          docker run -d --name valkey-cluster -p 127.0.0.1:23380:23380 \
+            valkey/valkey:8-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f \
+            valkey-server --port 23380 --cluster-enabled yes
+          deadline=$((SECONDS + 30))
+          until docker exec valkey-cluster valkey-cli -p 23380 ping 2>/dev/null | grep -q PONG; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::cluster-mode Valkey did not answer PING within 30s"
+              docker logs valkey-cluster || true
+              exit 1
+            fi
+            sleep 1
+          done
+          docker exec valkey-cluster valkey-cli -p 23380 cluster addslotsrange 0 16383
+          until docker exec valkey-cluster valkey-cli -p 23380 cluster info | grep -q '^cluster_state:ok'; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::cluster-mode Valkey did not reach cluster_state:ok within 30s of starting"
+              docker logs valkey-cluster || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+      # Same count check as above, with its own log so it cannot read the
+      # first step's figure.
+      - name: Cluster-mode refusal tests
+        env:
+          TOLLGATE_TEST_REDIS_CLUSTER_URL: redis://127.0.0.1:23380
+        run: |
+          set -o pipefail
+          cargo test --locked --lib redis_cluster_mode_live -- --ignored --test-threads=1 \
+            2>&1 | tee enforcement-cluster.log
+          ran=$(grep -oP '^test result: ok\. \K[0-9]+' enforcement-cluster.log | head -1 || true)
+          echo "cluster-mode tests run: ${ran:-0}"
+          if [ "${ran:-0}" -lt 2 ]; then
+            echo "::error::expected at least 2 cluster-mode tests, ran ${ran:-0}."
             echo "::error::If tests were removed on purpose, lower this floor deliberately."
             exit 1
           fi

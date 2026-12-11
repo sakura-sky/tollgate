@@ -28,12 +28,22 @@ resource "google_memorystore_instance" "cache" {
   instance_id = "${var.name_prefix}-valkey"
   location    = var.region
 
+  # Cluster mode disabled: one shard, one keyspace. The reserve script updates
+  # every budget a request matches in one atomic step, so its keys must all be
+  # on one server; a cluster-mode instance refuses it with CROSSSLOT, and the
+  # gateway refuses to start against one. Fixed at creation: changing it
+  # replaces the instance. (The `mode` inside persistence_config below is a
+  # different setting.)
+  mode           = "CLUSTER_DISABLED"
   shard_count    = var.valkey_shard_count
   node_type      = var.valkey_node_type
   engine_version = var.valkey_engine_version
 
-  # Auto-create the PSC endpoints in our VPC via the policy above.
-  desired_psc_auto_connections {
+  # Auto-create the PSC endpoints in our VPC via the policy above. The older
+  # desired_psc_auto_connections block made Terraform plan to replace a
+  # cluster-mode-disabled instance on every apply, because the API reports its
+  # endpoints in the form desired_auto_created_endpoints describes.
+  desired_auto_created_endpoints {
     network    = google_compute_network.vpc.id
     project_id = var.project_id
   }
@@ -72,5 +82,18 @@ resource "google_memorystore_instance" "cache" {
   depends_on = [
     google_network_connectivity_service_connection_policy.valkey,
     google_project_service.services,
+  ]
+}
+
+# The instance's primary endpoint, chosen by connection type rather than list
+# position, because the same endpoint can also list a read-only reader address.
+# The module creates its PSC connections automatically, so every connection
+# has a psc_auto_connection block. The Cloud Run service checks that exactly
+# one address matches.
+locals {
+  valkey_primary_addresses = [
+    for c in google_memorystore_instance.cache.endpoints[0].connections :
+    c.psc_auto_connection[0].ip_address
+    if c.psc_auto_connection[0].connection_type == "CONNECTION_TYPE_PRIMARY"
   ]
 }

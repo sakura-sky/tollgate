@@ -599,9 +599,10 @@ pub async fn serve(cfg: Config) -> Result<()> {
         crate::db::run_migrations(&db).await?;
     }
     ensure_schema_current(&db).await?;
-    let redis = ConnectionManager::new(redis_client)
-        .await
-        .context("connecting to Redis")?;
+    // Refuses a Valkey that cannot run the multi-key budget scripts (cluster
+    // mode). The live tests call `connect_valkey` directly; nothing in CI runs
+    // `serve` itself, so keep this the only way the gateway connects to Valkey.
+    let redis = crate::backends::connect_valkey(redis_client).await?;
 
     // Load budget config and prices from Postgres into the core.
     let budgets = load_budgets(&db).await.context("loading budgets")?;

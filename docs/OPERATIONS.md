@@ -47,16 +47,36 @@ the actual cost of whatever was in flight. That is bounded and it is the safe
 direction relative to the alternative, which was losing the entire period, but it
 is a reason to restart the gateway after a cache incident rather than leaving it.
 
-**Run Valkey as a single shard.** The budget counter keys carry no hash tag, so
-a request that touches several budgets at once, which is the normal case (a key
-budget, a provider budget, a model budget, a global one), hands several keys to
-one Lua script. In a sharded Valkey those keys hash to different slots and the
-script is refused with `CROSSSLOT`, which surfaces as a `503` on every request
-that spans more than one budget. The Terraform module pins `valkey_shard_count`
-to 1 and validates it: any other value fails `plan`. Raising it would not scale
-the gateway, it would break enforcement, so lifting the restriction means giving
-the counter keys a common hash tag in the code first, which also moves every
-existing counter to a new key name.
+**Run Valkey with cluster mode disabled.** A request usually matches several
+budgets at once (its key, its provider, its model, the global one), and the
+reserve script updates all of their counters in one atomic step. That needs
+every counter on one server. A Valkey running in cluster mode refuses such a
+script with `CROSSSLOT`, even when it has a single shard, and every budgeted
+request then gets a `503`. So `serve` checks at startup: it runs a small script
+over two keys that a cluster would place in different slots, and if the server
+refuses it with `CROSSSLOT`, or gives another reply only a cluster sends
+(`CLUSTERDOWN`, `TRYAGAIN`), `serve` exits with a message saying so. The script
+is sent the same way as the budget scripts and writes no keys, but it uses two
+keys of its own, `tollgate:probe:a` and `tollgate:probe:b`, so a Valkey ACL user
+needs access to them as well as to the counters; a key pattern of `~tollgate:*`
+covers both. Any other failure of that check also stops `serve`, with the
+server's error, except that while the server is loading its data, running a long
+script, not answering within the client's 500 ms reply timeout (a server running
+a long script stays silent for a few seconds before it says it is busy), or is a
+replica that has lost its primary, the check tries again after half a second,
+for about 15 seconds. The check detects cluster mode only: a read-only replica
+passes it and then refuses every budget write, so `TOLLGATE_REDIS__URL` must
+name the primary endpoint, never the reader. The Terraform module creates the
+Memorystore for Valkey instance with cluster mode disabled and keeps
+`valkey_shard_count` at 1. An instance's mode is fixed when it is created, so
+one made in cluster mode has to be replaced, not reconfigured.
+
+The module leaves `replica_count` unset, so the instance has no replicas. If
+you add them, Memorystore replicates asynchronously, and Google notes that
+"acknowledged writes may be lost" on failover. A counter that loses increments
+that way is still present, only low, so nothing rebuilds it and the gateway can
+admit spend past a limit until it restarts and the startup reconcile raises the
+counter from the ledger. Restart the gateway after a failover.
 
 Run Valkey with `maxmemory-policy noeviction` and do not share the instance with
 other workloads. Counters carry a 40-day expiry, so under any `volatile-*` policy

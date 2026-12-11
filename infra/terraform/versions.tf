@@ -7,7 +7,7 @@ terraform {
   required_providers {
     google = {
       source  = "hashicorp/google"
-      version = ">= 6.24, < 7.0"
+      version = ">= 6.37, < 7.0"
     }
     # hashicorp/google-beta was required and configured here, but no resource in
     # this module sets `provider = google-beta`, so it only ever cost a second

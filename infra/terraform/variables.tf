@@ -82,23 +82,19 @@ variable "valkey_node_type" {
 variable "valkey_shard_count" {
   type = number
   description = <<-EOT
-    Memorystore for Valkey shard count. Leave at 1.
+    Memorystore for Valkey shard count. Must be 1.
 
-    Budget counter keys carry no hash tag, and a single request reserves against
-    several budgets at once (its key, the provider, the model, the global one)
-    in one Lua script. Across shards those keys land in different slots and the
-    script is refused with CROSSSLOT, so raising this does not scale the gateway,
-    it breaks enforcement for every request that spans more than one budget.
-
-    Giving the keys a common hash tag would lift the restriction, and would also
-    rename every existing counter, so it is a deliberate migration rather than a
-    variable change.
+    The module creates the instance with cluster mode disabled, which has
+    exactly one shard. A request reserves against several budgets at once (its
+    key, the provider, the model, the global one) in one Lua script, and that
+    needs every counter in one keyspace. Kept as a variable so existing tfvars
+    that set it to 1 still apply.
   EOT
   default     = 1
 
   validation {
     condition     = var.valkey_shard_count == 1
-    error_message = "Budget counter keys are not hash-tagged, so a multi-shard Valkey refuses the reserve script with CROSSSLOT. See the comment above before changing this."
+    error_message = "The Valkey instance runs with cluster mode disabled, which has exactly one shard. See the description above."
   }
 }
 
