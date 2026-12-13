@@ -83,7 +83,7 @@ RUN cargo build --release --locked --bin tollgate
 # image only when the digest here is moved to a rebuilt image, and rebuilding
 # an existing release does not pick one up. Dependabot proposes that move when
 # the tag is rebuilt.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 # Version and revision come from the build, because the image cannot know them
 # on its own. Defaults are deliberately not-a-real-version: an image labelled
