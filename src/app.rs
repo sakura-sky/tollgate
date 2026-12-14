@@ -544,6 +544,30 @@ pub async fn serve(cfg: Config) -> Result<()> {
             ),
         }
     }
+    // The egress proxy, and the provider bases it must be able to carry. The
+    // proxy takes `https://` destinations only, so while one is set any other
+    // base would connect directly: refused, without echoing the URL.
+    let egress = crate::egress::EgressProxy::parse(&cfg.providers.egress_proxy)?;
+    if egress.is_some() {
+        let https = |base: &str| reqwest::Url::parse(base).is_ok_and(|u| u.scheme() == "https");
+        if cfg.providers.anthropic.enabled && !https(&cfg.providers.anthropic.base_url) {
+            anyhow::bail!(
+                "TOLLGATE_PROVIDERS__ANTHROPIC__BASE_URL must be an https:// URL while \
+                 TOLLGATE_PROVIDERS__EGRESS_PROXY is set: the proxy carries https:// \
+                 traffic only, so any other base would connect directly"
+            );
+        }
+        if cfg.providers.openai.enabled
+            && cfg.providers.openai.upstream == "custom"
+            && !https(&cfg.providers.openai.base_url)
+        {
+            anyhow::bail!(
+                "TOLLGATE_PROVIDERS__OPENAI__BASE_URL must be an https:// URL while \
+                 TOLLGATE_PROVIDERS__EGRESS_PROXY is set: the proxy carries https:// \
+                 traffic only, so any other base would connect directly"
+            );
+        }
+    }
     // Per-model rules and the gs:// allowlist: config errors, so they are
     // refused here, before the database is touched.
     let thinking_rules = crate::providers::ThinkingRules::from_config(&cfg.providers.models)
@@ -633,27 +657,8 @@ pub async fn serve(cfg: Config) -> Result<()> {
     }
     spawn_maintenance_task(db.clone(), cfg.retention.window);
 
-    // Do NOT follow redirects: a cross-host redirect would resend the request,
-    // including provider credentials (e.g. Anthropic's x-api-key), to another
-    // host. Treat any 3xx as an upstream error instead.
-    let http = reqwest::Client::builder()
-        // The PROVIDER timeout, not the local-route one. A non-streaming LLM
-        // sends no headers until generation finishes, so this has to allow for a
-        // full large response.
-        .timeout(cfg.providers.request_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("building HTTP client")?;
-
-    // Streaming client for the OpenAI SSE relay: NO total request timeout (a total
-    // deadline would sever long streams mid-body), only a connect timeout.
-    // Redirects stay disabled (credential protection). Per-read idle timeout and a
-    // max stream duration are enforced by the relay task.
-    let stream_http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("building streaming HTTP client")?;
+    let (http, stream_http) = crate::egress::provider_clients(&cfg.providers, egress.as_ref())?;
+    crate::egress::log_egress(egress.as_ref(), &crate::egress::ambient_proxy_variables());
 
     let mut providers: HashMap<String, Arc<dyn Provider>> = HashMap::new();
     if cfg.providers.enable_mock {
@@ -1812,10 +1817,25 @@ async fn openai_chat_stream(state: AppState, authed: Authed, body: String) -> Re
         overhead_micros,
     );
 
-    // Open the upstream stream. A connection failure means the provider never
-    // billed, so settle to zero (parity with the buffered forward-error path).
+    // Open the upstream stream. A connection failure, which ends before the
+    // TLS session with the provider is established, means the provider never
+    // billed, so settle to zero; a send failure once that session is up is
+    // possibly billed and charged the reservation, whether or not the request
+    // was written (parity with the buffered forward-error path).
     let upstream = match provider.forward_stream(&body).await {
         Ok(r) => r,
+        Err(ProviderError::MeteringFailed(m)) => {
+            // Possibly billed; charge the reservation rather than releasing.
+            tracing::error!(detail = %m, "openai stream may have been billed but not metered");
+            guard
+                .settle(reserve_micros, Usage::default(), "estimated")
+                .await;
+            return openai_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "upstream provider error",
+            );
+        }
         Err(e) => {
             tracing::warn!(detail = %e.to_string(), "openai stream upstream error");
             guard.settle(0, Usage::default(), "error").await;
@@ -3327,7 +3347,7 @@ mod tests {
         assert!(msg.contains("connecting to Postgres"), "control: {msg}");
 
         type Case = (&'static str, &'static str, fn(&mut Config));
-        let cases: [Case; 23] = [
+        let cases: [Case; 26] = [
             (
                 "additive thinking without a bound",
                 "thinking = \"additive\" needs max_thinking_tokens",
@@ -3507,6 +3527,33 @@ mod tests {
                     c.database.acquire_timeout = Duration::from_millis(2_147_483_648);
                 },
             ),
+            (
+                "egress proxy credentials over http",
+                "accepted only with an https:// proxy URL",
+                |c| {
+                    c.providers.egress_proxy = "http://tg-user:SECRETMARK@h:3128".to_owned();
+                },
+            ),
+            (
+                "non-https anthropic base while a proxy is set",
+                "TOLLGATE_PROVIDERS__ANTHROPIC__BASE_URL must be an https:// URL",
+                |c| {
+                    c.providers.egress_proxy = "http://proxy.internal:3128".to_owned();
+                    c.providers.anthropic.enabled = true;
+                    c.providers.anthropic.base_url = "http://anthropic.internal".to_owned();
+                },
+            ),
+            (
+                "non-https custom openai base while a proxy is set",
+                "TOLLGATE_PROVIDERS__OPENAI__BASE_URL must be an https:// URL",
+                |c| {
+                    c.providers.egress_proxy = "http://proxy.internal:3128".to_owned();
+                    c.providers.openai.enabled = true;
+                    c.providers.openai.upstream = "custom".to_owned();
+                    c.providers.openai.base_url = "http://upstream.example".to_owned();
+                    c.providers.openai.api_key = "k".to_owned();
+                },
+            ),
         ];
 
         for (label, want, break_it) in cases {
@@ -3518,6 +3565,27 @@ mod tests {
                 !msg.contains("connecting to Postgres"),
                 "{label}: reached Postgres before the config check: {msg}"
             );
+        }
+    }
+
+    /// A refused egress proxy value never reaches the boot error: neither the
+    /// password nor the user name. Control: the error names the setting.
+    #[tokio::test]
+    async fn a_refused_egress_proxy_is_never_echoed_at_boot() {
+        for value in [
+            "http://tg-user:SECRETMARK@h:3128",
+            "https://tg-user:SECRETMARK@h",
+            "https://tg-user:SECRETMARK@h:3128/x",
+        ] {
+            let mut cfg = Config::default();
+            cfg.security.api_key_pepper = "test-pepper-not-the-dev-placeholder".to_owned();
+            cfg.database.url = "postgres://tollgate:tollgate@127.0.0.1:1/tollgate".to_owned();
+            cfg.providers.egress_proxy = value.to_owned();
+            let err = serve(cfg).await.expect_err("refused");
+            let msg = format!("{err:#} {err:?}");
+            assert!(msg.contains("TOLLGATE_PROVIDERS__EGRESS_PROXY"), "{msg}");
+            assert!(!msg.contains("SECRETMARK"), "{msg}");
+            assert!(!msg.contains("tg-user"), "{msg}");
         }
     }
 
@@ -4564,6 +4632,7 @@ mod gate_tests {
         keys: Arc<TestKeys>,
         metrics: Arc<Metrics>,
         usage: Arc<MemUsageSink>,
+        budgets: Arc<Budgets>,
         /// A valid key.
         key: String,
         /// The valid key's prefix with a different, well-formed secret.
@@ -4612,6 +4681,16 @@ mod gate_tests {
         openai_on_vertex: bool,
         /// Replace the default price book (when the deployment is priced).
         prices: Option<Vec<ModelPrice>>,
+        /// Build the provider clients with the production builder, with
+        /// `egress_connect_timeout`, through this egress proxy; the providers
+        /// get the streaming client as well.
+        egress: Option<crate::egress::EgressProxy>,
+        /// The connect timeout for `egress`: the production 10 s unless a
+        /// test needs a connect that never completes to fail sooner.
+        egress_connect_timeout: Duration,
+        /// Build the Vertex OpenAI-compatible provider with no static token,
+        /// fetching one from this metadata URL.
+        vertex_token_url: Option<String>,
     }
 
     impl Default for Options {
@@ -4633,6 +4712,9 @@ mod gate_tests {
                 vertex_upstream: None,
                 openai_on_vertex: false,
                 prices: None,
+                egress: None,
+                egress_connect_timeout: crate::egress::PROVIDER_CONNECT_TIMEOUT,
+                vertex_token_url: None,
             }
         }
     }
@@ -4665,26 +4747,55 @@ mod gate_tests {
         };
 
         // No system proxy: the stub upstream is on loopback.
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("client builds");
+        let (http, stream_http) = match &opts.egress {
+            None => {
+                let http = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("client builds");
+                (http.clone(), http)
+            }
+            Some(egress) => crate::egress::provider_clients_with_connect_timeout(
+                &crate::config::Config::default().providers,
+                Some(egress),
+                opts.egress_connect_timeout,
+            )
+            .expect("clients build"),
+        };
         let openai = d.openai.then(|| {
             let base = opts
                 .upstream
                 .clone()
                 .unwrap_or_else(|| CLOSED_HTTP.to_owned());
             Arc::new(if opts.openai_on_vertex {
-                OpenAiProvider::vertex(http.clone(), http.clone(), "p", "global", "t".to_owned())
-                    .with_base_url(base)
+                let p = OpenAiProvider::vertex(
+                    http.clone(),
+                    stream_http.clone(),
+                    "p",
+                    "global",
+                    "t".to_owned(),
+                )
+                .with_base_url(base);
+                match &opts.vertex_token_url {
+                    Some(url) => p.with_tokens(
+                        crate::providers::TokenSource::new(String::new())
+                            .with_metadata_url(url.clone()),
+                    ),
+                    None => p,
+                }
             } else {
-                OpenAiProvider::custom(http.clone(), http.clone(), base, "test-key".to_owned())
+                OpenAiProvider::custom(
+                    http.clone(),
+                    stream_http.clone(),
+                    base,
+                    "test-key".to_owned(),
+                )
             })
         });
         let anthropic = d.anthropic.then(|| {
             Arc::new(crate::providers::AnthropicProvider::new(
                 http.clone(),
-                http.clone(),
+                stream_http.clone(),
                 "test-key".to_owned(),
                 opts.upstream
                     .clone()
@@ -4743,11 +4854,12 @@ mod gate_tests {
         };
         let metrics = Arc::new(Metrics::default());
         let usage = Arc::new(MemUsageSink::new());
+        let budgets = Arc::new(Budgets::new(budget_list.clone()));
         let core = GatewayCore {
             dummy_hash: hasher.hash("dummy"),
             hasher,
             keys: key_store,
-            budgets: Arc::new(Budgets::new(budget_list.clone())),
+            budgets: budgets.clone(),
             usage: usage.clone(),
             prices: Arc::new(prices),
             providers,
@@ -4774,6 +4886,7 @@ mod gate_tests {
             keys,
             metrics,
             usage,
+            budgets,
             key: generated.plaintext,
             wrong_secret,
         }
@@ -5039,10 +5152,9 @@ mod gate_tests {
     /// surface and in every deployment, counted once as `key_store_error` and
     /// never as `unauthenticated`.
     ///
-    /// The hanging store runs in real time (the crate does not enable tokio's
-    /// `test-util`), so it covers the two extreme deployments only; the failing
-    /// store covers all of them, and the gate's response does not depend on
-    /// which of the two happened.
+    /// The hanging store runs in real time, so it covers the two extreme
+    /// deployments only; the failing store covers all of them, and the gate's
+    /// response does not depend on which of the two happened.
     #[tokio::test]
     async fn a_key_store_that_fails_or_hangs_is_a_503_never_a_401() {
         let lookup_timeout = Duration::from_millis(100);
@@ -7418,5 +7530,699 @@ mod gate_tests {
                 "{name}"
             );
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Egress proxy (`providers.egress_proxy`)
+    // ---------------------------------------------------------------------
+
+    const EGRESS_CHILD: &str = "app::gate_tests::egress_tls_child";
+
+    fn egress_proxy(value: &str) -> crate::egress::EgressProxy {
+        crate::egress::EgressProxy::parse(value)
+            .expect("parses")
+            .expect("a proxy")
+    }
+
+    /// The one ledger row, waiting for a stream's relay to settle.
+    async fn one_row(h: &Harness, ctx: &str) -> crate::gateway::StoredUsage {
+        let mut rows = h.usage.snapshot();
+        for _ in 0..200 {
+            if !rows.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            rows = h.usage.snapshot();
+        }
+        assert_eq!(rows.len(), 1, "{ctx}: {rows:?}");
+        rows[0].clone()
+    }
+
+    fn global_spent(h: &Harness) -> i64 {
+        h.budgets
+            .spent(&Scope::Global, Period::Monthly, UtcDateTime::now())
+    }
+
+    async fn send_keyed(h: &Harness, path: &str, body: &str) -> Response {
+        h.send(with(
+            request(&Method::POST, path, Body::from(body.to_owned())),
+            "x-tollgate-key",
+            &h.key,
+        ))
+        .await
+    }
+
+    /// Every provider call goes through the configured proxy, and a refused
+    /// tunnel is released (`error` at 0): native Vertex, OpenAI on Vertex,
+    /// custom OpenAI and Anthropic, buffered and streaming, and the Vertex
+    /// token count under `exact`, each with a fresh provider. Control: the
+    /// `exact` case takes no reservation at all, while the others take one
+    /// and release it.
+    #[tokio::test]
+    async fn egress_proxy_carries_every_provider_call_and_a_refused_tunnel_is_released() {
+        use crate::egress::testing::{ProxyMode, StubMode, proxy, stub};
+        let vertex_body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"maxOutputTokens": VERTEX_MAX_OUTPUT}
+        })
+        .to_string();
+        // (label, path, body, OpenAI on Vertex, native Vertex, exact)
+        let cases: [(&str, &str, &str, bool, bool, bool); 8] = [
+            (
+                "custom openai",
+                "/v1/chat/completions",
+                BUFFERED_BODY,
+                false,
+                false,
+                false,
+            ),
+            (
+                "custom openai stream",
+                "/v1/chat/completions",
+                STREAM_BODY,
+                false,
+                false,
+                false,
+            ),
+            (
+                "openai on vertex",
+                "/v1/chat/completions",
+                OPENAI_VERTEX_BODY,
+                true,
+                false,
+                false,
+            ),
+            (
+                "openai on vertex stream",
+                "/v1/chat/completions",
+                OPENAI_VERTEX_STREAM_BODY,
+                true,
+                false,
+                false,
+            ),
+            (
+                "anthropic",
+                "/v1/messages",
+                BUFFERED_BODY,
+                false,
+                false,
+                false,
+            ),
+            (
+                "anthropic stream",
+                "/v1/messages",
+                STREAM_BODY,
+                false,
+                false,
+                false,
+            ),
+            (
+                "native vertex",
+                VERTEX_PATH,
+                &vertex_body,
+                false,
+                true,
+                false,
+            ),
+            (
+                "native vertex exact count",
+                VERTEX_PATH,
+                &vertex_body,
+                false,
+                true,
+                true,
+            ),
+        ];
+        for (label, path, body, on_vertex, native, exact) in cases {
+            let dest = stub(StubMode::Close).await;
+            let px = proxy(ProxyMode::Refuse, false).await;
+            let base = format!("https://localhost:{}", dest.addr.port());
+            let h = harness(Options {
+                egress: Some(egress_proxy(&px.url("http", ""))),
+                upstream: Some(base.clone()),
+                vertex_upstream: native.then(|| base.clone()),
+                openai_on_vertex: on_vertex,
+                prices: on_vertex.then(|| vec![openai_vertex_price()]),
+                deployment: Deployment {
+                    exact,
+                    ..Options::default().deployment
+                },
+                ..Options::default()
+            });
+            let resp = send_keyed(&h, path, body).await;
+            assert!(
+                resp.status().is_server_error(),
+                "{label}: {}",
+                resp.status()
+            );
+            let _ = body_text(resp).await;
+            let connects = px.connects();
+            assert_eq!(connects.len(), 1, "{label}: {connects:?}");
+            assert!(
+                connects[0].starts_with(&format!("CONNECT localhost:{} ", dest.addr.port())),
+                "{label}: {connects:?}"
+            );
+            assert_eq!(dest.connections(), 0, "{label}: direct");
+            let row = one_row(&h, label).await;
+            assert_eq!(
+                (row.decision.as_str(), row.cost_micros),
+                ("error", 0),
+                "{label}"
+            );
+            assert_eq!(global_spent(&h), 0, "{label}");
+            // A reservation creates the counter and releasing it leaves the
+            // counter at 0, so no counter is the proof no reservation was taken.
+            assert_eq!(
+                h.budgets.counter_count(),
+                usize::from(!exact),
+                "{label}: reservation taken"
+            );
+        }
+    }
+
+    /// A proxy that never answers is a connect failure: released, `error` at
+    /// 0, within a 1 s connect timeout.
+    #[tokio::test]
+    async fn a_silent_egress_proxy_is_released_through_the_gateway() {
+        use crate::egress::testing::{ProxyMode, StubMode, proxy, stub};
+        let dest = stub(StubMode::Close).await;
+        let px = proxy(ProxyMode::Silent, false).await;
+        for (path, body) in [
+            ("/v1/chat/completions", BUFFERED_BODY),
+            ("/v1/chat/completions", STREAM_BODY),
+        ] {
+            let h = harness(Options {
+                egress: Some(egress_proxy(&px.url("http", ""))),
+                egress_connect_timeout: Duration::from_secs(1),
+                upstream: Some(dest.url("https")),
+                ..Options::default()
+            });
+            let started = std::time::Instant::now();
+            let resp = send_keyed(&h, path, body).await;
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "{body}");
+            assert!(started.elapsed() < Duration::from_secs(10), "{body}");
+            let row = one_row(&h, body).await;
+            assert_eq!(
+                (row.decision.as_str(), row.cost_micros),
+                ("error", 0),
+                "{body}"
+            );
+            assert_eq!(global_spent(&h), 0, "{body}");
+        }
+        assert_eq!(dest.connections(), 0);
+        assert_eq!(px.connections(), 2);
+    }
+
+    /// The startup log names the proxy variables that are set, never their
+    /// values, whether or not a proxy is configured, and the `info` line
+    /// never shows the proxy's credentials. Control: an empty value is not
+    /// counted as set.
+    #[test]
+    fn ambient_proxy_variables_lists_set_names_only() {
+        use crate::egress::{ambient_proxy_variables_from, log_egress};
+        use std::ffi::OsString;
+        let names = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ];
+        let marker = |name: &str| format!("http://u:VALUEMARK{name}@ambient.test:3128");
+        let all =
+            ambient_proxy_variables_from(|n| names.contains(&n).then(|| OsString::from(marker(n))));
+        assert_eq!(all, names);
+        let some = ambient_proxy_variables_from(|n| match n {
+            "HTTP_PROXY" => Some(OsString::new()),
+            "all_proxy" => Some(OsString::from("x")),
+            _ => None,
+        });
+        assert_eq!(some, ["all_proxy"], "an empty value is not set");
+
+        let captured = Captured::default();
+        let proxy = egress_proxy("https://tg-user:SECRETMARK@127.0.0.1:3128");
+        {
+            let _guard = captured.install(tracing::Level::INFO);
+            log_egress(None, &all);
+            log_egress(Some(&proxy), &all);
+            log_egress(None, &[]);
+        }
+        let raw = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        for leak in ["VALUEMARK", "SECRETMARK", "tg-user", "ambient.test"] {
+            assert!(!raw.contains(leak), "{leak} logged: {raw}");
+        }
+        let lines = captured.lines();
+        let level = |l: &Value| l["level"].as_str().unwrap_or_default().to_owned();
+        let infos: Vec<&Value> = lines.iter().filter(|l| level(l) == "INFO").collect();
+        let warns: Vec<&Value> = lines.iter().filter(|l| level(l) == "WARN").collect();
+        assert_eq!(infos.len(), 3, "{raw}");
+        assert_eq!(infos[0]["fields"]["egress"], "direct");
+        assert_eq!(infos[0]["fields"]["proxy_credentials"], false);
+        assert_eq!(infos[1]["fields"]["egress"], "https://127.0.0.1:3128");
+        assert_eq!(infos[1]["fields"]["proxy_credentials"], true);
+        assert_eq!(
+            warns.len(),
+            2,
+            "one warn per boot with variables set: {raw}"
+        );
+        for w in &warns {
+            assert_eq!(w["fields"]["variables"], names.join(","), "{raw}");
+        }
+        let direct = warns[0]["fields"]["message"].as_str().unwrap();
+        let proxied = warns[1]["fields"]["message"].as_str().unwrap();
+        assert!(direct.contains("connects directly"), "{direct}");
+        assert!(proxied.contains("uses the egress proxy"), "{proxied}");
+    }
+
+    const AMBIENT_PROXY_NAMES: [&str; 8] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+
+    /// The proxy variables of a real process, read the way `serve` reads
+    /// them: the startup log names every variable that is set and shows no
+    /// part of any value (user name, password or host), with or without a
+    /// configured proxy. Runs in a child because the environment is
+    /// process-wide.
+    #[test]
+    fn ambient_proxy_values_stay_out_of_the_startup_log() {
+        let envs: Vec<(&str, String)> = AMBIENT_PROXY_NAMES
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    format!("http://envuser:SECRETMARK{name}@envhost.test:3128"),
+                )
+            })
+            .collect();
+        let counts = crate::egress::testing::run_child(
+            "app::gate_tests::ambient_proxy_log_child",
+            "ambient-log",
+            &envs,
+            None,
+        );
+        assert_eq!(counts, "infos=2 warns=2 leaks=0");
+    }
+
+    /// Run in a re-executed child only, with every proxy variable set to a
+    /// marker value; without a run id it does nothing.
+    #[test]
+    #[ignore = "re-executed by the egress tests with a run id"]
+    fn ambient_proxy_log_child() {
+        let Ok(run) = std::env::var(crate::egress::testing::CHILD_RUN) else {
+            return;
+        };
+        assert_eq!(run, "ambient-log", "unknown run");
+        let names = AMBIENT_PROXY_NAMES;
+        for name in names {
+            let value = std::env::var(name).unwrap_or_default();
+            assert!(value.contains("SECRETMARK"), "{name} not set: {value:?}");
+        }
+        let captured = Captured::default();
+        let proxy = egress_proxy("http://127.0.0.1:3128");
+        {
+            let _guard = captured.install(tracing::Level::INFO);
+            let ambient = crate::egress::ambient_proxy_variables();
+            crate::egress::log_egress(None, &ambient);
+            crate::egress::log_egress(Some(&proxy), &ambient);
+        }
+        let raw = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let leaks = ["SECRETMARK", "envuser", "envhost.test"]
+            .into_iter()
+            .filter(|leak| raw.contains(leak))
+            .collect::<Vec<_>>();
+        assert!(leaks.is_empty(), "{leaks:?} logged: {raw}");
+        let lines = captured.lines();
+        let level = |l: &Value| l["level"].as_str().unwrap_or_default().to_owned();
+        let infos = lines.iter().filter(|l| level(l) == "INFO").count();
+        let warns: Vec<&Value> = lines.iter().filter(|l| level(l) == "WARN").collect();
+        assert_eq!(infos, 2, "{raw}");
+        assert_eq!(warns.len(), 2, "{raw}");
+        for w in &warns {
+            assert_eq!(w["fields"]["variables"], names.join(","), "{raw}");
+        }
+        crate::egress::testing::child_done(
+            &run,
+            &format!("infos={infos} warns={} leaks={}", warns.len(), leaks.len()),
+        );
+    }
+
+    /// Run in a re-executed child only, with `SSL_CERT_FILE` naming the test
+    /// CA, dispatched on its run id; without one it does nothing.
+    #[test]
+    #[ignore = "re-executed by the egress tests with a run id"]
+    fn egress_tls_child() {
+        let Ok(run) = std::env::var(crate::egress::testing::CHILD_RUN) else {
+            return;
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        match run.as_str() {
+            "full-request" => rt.block_on(full_request_child()),
+            "inspecting-5xx" => rt.block_on(inspecting_5xx_child()),
+            "stream-send-failure" => rt.block_on(stream_send_failure_child()),
+            "tunnel-close" => rt.block_on(tunnel_close_child()),
+            other => panic!("unknown run {other}"),
+        }
+    }
+
+    fn run_egress_child(run: &'static str) -> tokio::task::JoinHandle<String> {
+        tokio::task::spawn_blocking(move || {
+            crate::egress::testing::run_child(
+                EGRESS_CHILD,
+                run,
+                &[("SSL_CERT_FILE", crate::egress::testing::TEST_CA.to_owned())],
+                None,
+            )
+        })
+    }
+
+    /// A full request through an `https://` proxy with credentials: the user
+    /// name, the password and their base64 form appear in no log line and no
+    /// response. Control: the proxy received exactly
+    /// `Proxy-Authorization: Basic ` and that base64 value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn egress_proxy_credentials_stay_out_of_logs_and_responses() {
+        let counts = run_egress_child("full-request").await.expect("child joins");
+        assert_eq!(counts, "connects=1 answered=1 direct=0");
+    }
+
+    async fn full_request_child() {
+        use crate::egress::testing::{
+            ProxyMode, StubMode, basic, child_done, http_reply, proxy, proxy_authorization, stub,
+        };
+        let reply = http_reply(
+            "200 OK",
+            "application/json",
+            openai_reply(
+                r#","usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}"#,
+            ),
+        );
+        let dest = stub(StubMode::Close).await;
+        let px = proxy(ProxyMode::Inspect(Some(reply)), true).await;
+        let captured = Captured::default();
+        let _guard = captured.install(tracing::Level::TRACE);
+        let h = harness(Options {
+            egress: Some(egress_proxy(&format!(
+                "https://tg-user:SECRETMARK@localhost:{}",
+                px.addr.port()
+            ))),
+            upstream: Some(format!("https://localhost:{}", dest.addr.port())),
+            ..Options::default()
+        });
+        let resp = send_keyed(&h, "/v1/chat/completions", BUFFERED_BODY).await;
+        let status = resp.status();
+        let headers = format!("{:?}", resp.headers());
+        let body = body_text(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let row = one_row(&h, "full-request").await;
+        assert_eq!(row.decision, "allowed");
+        let auth = basic("tg-user:SECRETMARK");
+        let b64 = auth.trim_start_matches("Basic ");
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(!logs.is_empty());
+        for out in [&logs, &headers, &body] {
+            for leak in ["tg-user", "SECRETMARK", b64] {
+                assert!(!out.contains(leak), "{leak} in {out}");
+            }
+        }
+        let connects = px.connects();
+        assert_eq!(connects.len(), 1, "{connects:?}");
+        assert_eq!(proxy_authorization(&connects[0]), Some(auth));
+        assert_eq!(dest.connections(), 0);
+        child_done(
+            "full-request",
+            &format!(
+                "connects={} answered={} direct={}",
+                connects.len(),
+                px.answered(),
+                dest.connections()
+            ),
+        );
+    }
+
+    /// A TLS-inspecting proxy that answers its own 5xx after forwarding: a
+    /// buffered 504 without usage is `error` at 0, and the streaming row is
+    /// `error` at 0 too, which is how a streaming non-2xx always settles.
+    /// Control: a buffered 504 that reports usage settles on that usage
+    /// (`error`, 105 micros); the stub counts its answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_error_without_usage_after_forwarding_is_recorded_as_error() {
+        let counts = run_egress_child("inspecting-5xx")
+            .await
+            .expect("child joins");
+        assert_eq!(counts, "rows=3 answered=3");
+    }
+
+    async fn inspecting_5xx_child() {
+        use crate::egress::testing::{ProxyMode, StubMode, child_done, http_reply, proxy, stub};
+        let no_usage = r#"{"error":{"message":"upstream timed out","type":"gateway_timeout"}}"#;
+        let with_usage = r#"{"error":{"message":"upstream timed out"},"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
+        let rows = [
+            ("buffered 504 without usage", BUFFERED_BODY, no_usage, 0),
+            ("buffered 504 with usage", BUFFERED_BODY, with_usage, 105),
+            ("stream 504 without usage", STREAM_BODY, no_usage, 0),
+        ];
+        let mut answered = 0;
+        for (label, body, reply, cost) in rows {
+            let dest = stub(StubMode::Close).await;
+            let px = proxy(
+                ProxyMode::Inspect(Some(http_reply(
+                    "504 Gateway Timeout",
+                    "application/json",
+                    reply,
+                ))),
+                false,
+            )
+            .await;
+            let h = harness(Options {
+                egress: Some(egress_proxy(&px.url("http", ""))),
+                upstream: Some(format!("https://localhost:{}", dest.addr.port())),
+                ..Options::default()
+            });
+            let resp = send_keyed(&h, "/v1/chat/completions", body).await;
+            assert!(
+                resp.status().is_server_error(),
+                "{label}: {}",
+                resp.status()
+            );
+            let _ = body_text(resp).await;
+            let row = one_row(&h, label).await;
+            assert_eq!(
+                (row.decision.as_str(), row.cost_micros),
+                ("error", cost),
+                "{label}"
+            );
+            assert_eq!(px.answered(), 1, "{label}");
+            assert_eq!(dest.connections(), 0, "{label}");
+            answered += px.answered();
+        }
+        child_done(
+            "inspecting-5xx",
+            &format!("rows={} answered={answered}", rows.len()),
+        );
+    }
+
+    /// The reservation for `body` on the OpenAI route, read from a 2xx that is
+    /// not an event stream, which is charged the reservation.
+    async fn openai_stream_reservation(on_vertex: bool, body: &str) -> i64 {
+        let h = harness(Options {
+            upstream: Some(stub_typed(200, "application/json", "{}").await),
+            openai_on_vertex: on_vertex,
+            prices: on_vertex.then(|| vec![openai_vertex_price()]),
+            ..Options::default()
+        });
+        let _ = body_text(send_keyed(&h, "/v1/chat/completions", body).await).await;
+        let row = one_row(&h, "reservation").await;
+        assert_eq!(row.decision, "estimated");
+        assert!(row.cost_micros > 0);
+        row.cost_micros
+    }
+
+    /// Send one OpenAI-compatible stream request and return the ledger row
+    /// and the global budget counter after it.
+    async fn openai_stream_send(opts: Options, body: &str, ctx: &str) -> (i64, String, i64) {
+        let h = harness(opts);
+        let resp = send_keyed(&h, "/v1/chat/completions", body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "{ctx}");
+        let _ = body_text(resp).await;
+        let row = one_row(&h, ctx).await;
+        (row.cost_micros, row.decision, global_spent(&h))
+    }
+
+    const OPENAI_STREAM_ROUTES: [(bool, &str); 2] =
+        [(false, STREAM_BODY), (true, OPENAI_VERTEX_STREAM_BODY)];
+
+    /// An OpenAI-compatible stream whose send fails after the request was
+    /// written (the upstream reads it whole and closes without answering) may
+    /// have been billed: it is charged the reservation as `estimated`, and
+    /// the budget counter holds it, on both upstreams, direct here and
+    /// through the proxy in the child. The stub counts the request, so a
+    /// failure before it was written cannot pass. Controls, in the same
+    /// harness: a refused connection and a metadata token failure are
+    /// released, `error` at 0.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn openai_stream_send_failure_after_forwarding_is_charged_the_reservation() {
+        use crate::egress::testing::{StubMode, stub};
+        for (on_vertex, body) in OPENAI_STREAM_ROUTES {
+            let ctx = format!("on_vertex={on_vertex}");
+            let reserve = openai_stream_reservation(on_vertex, body).await;
+            let upstream = stub(StubMode::ReadAndClose).await;
+            let opts = |up: String, token_url: Option<String>| Options {
+                upstream: Some(up),
+                openai_on_vertex: on_vertex,
+                prices: on_vertex.then(|| vec![openai_vertex_price()]),
+                vertex_token_url: token_url,
+                ..Options::default()
+            };
+            let got = openai_stream_send(opts(upstream.url("http"), None), body, &ctx).await;
+            assert_eq!(got, (reserve, "estimated".to_owned(), reserve), "{ctx}");
+            assert_eq!(upstream.requests(), 1, "{ctx}");
+
+            let got = openai_stream_send(opts(CLOSED_HTTP.to_owned(), None), body, &ctx).await;
+            assert_eq!(got, (0, "error".to_owned(), 0), "{ctx}: refused connection");
+            if on_vertex {
+                let got = openai_stream_send(
+                    opts(upstream.url("http"), Some(format!("{CLOSED_HTTP}/token"))),
+                    body,
+                    &ctx,
+                )
+                .await;
+                assert_eq!(got, (0, "error".to_owned(), 0), "{ctx}: metadata failure");
+            }
+            assert_eq!(upstream.requests(), 1, "{ctx}: controls sent nothing");
+        }
+        let counts = run_egress_child("stream-send-failure")
+            .await
+            .expect("child joins");
+        assert_eq!(counts, "rows=2 inspected=2");
+    }
+
+    /// Where a tunnel closes decides the charge. Through an egress proxy that
+    /// answers `CONNECT` with 200, a close before the TLS session with the
+    /// provider is established (at once, or after reading the ClientHello) is
+    /// a connect failure: no request byte can have reached the provider, so
+    /// it is released, `error` at 0. A close once that session is up is
+    /// charged the reservation as `estimated`, whether the request was not
+    /// yet read or was read in full. Buffered and streaming custom OpenAI,
+    /// each row on a fresh harness. Control: the two sides of the boundary
+    /// are each other's control (same proxy, request and trusted
+    /// certificate, opposite outcomes), and the proxy counts that it closed
+    /// at its point, so a row cannot pass by failing somewhere else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tunnel_closed_before_the_provider_tls_session_is_released_after_it_charged() {
+        let counts = run_egress_child("tunnel-close").await.expect("child joins");
+        assert_eq!(counts, "rows=8 released=4 charged=4");
+    }
+
+    async fn tunnel_close_child() {
+        use crate::egress::testing::{ProxyMode, StubMode, TunnelClose, child_done, proxy, stub};
+        // (close point, proxy mode, charged)
+        let points = [
+            (
+                "closes at once after 200",
+                ProxyMode::CloseTunnel(TunnelClose::AtOnce),
+                false,
+            ),
+            (
+                "closes after reading the ClientHello",
+                ProxyMode::CloseTunnel(TunnelClose::AfterClientHello),
+                false,
+            ),
+            (
+                "closes once the TLS session is up",
+                ProxyMode::CloseTunnel(TunnelClose::AfterHandshake),
+                true,
+            ),
+            (
+                "reads the request and closes",
+                ProxyMode::Inspect(None),
+                true,
+            ),
+        ];
+        let (mut rows, mut released, mut charged) = (0, 0, 0);
+        for body in [BUFFERED_BODY, STREAM_BODY] {
+            let reserve = openai_stream_reservation(false, body).await;
+            for (point, mode, charge) in points {
+                let ctx = format!("{point}, stream={}", body == STREAM_BODY);
+                let dest = stub(StubMode::Close).await;
+                let px = proxy(mode, false).await;
+                let h = harness(Options {
+                    egress: Some(egress_proxy(&px.url("http", ""))),
+                    upstream: Some(format!("https://localhost:{}", dest.addr.port())),
+                    ..Options::default()
+                });
+                let resp = send_keyed(&h, "/v1/chat/completions", body).await;
+                assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "{ctx}");
+                let _ = body_text(resp).await;
+                let row = one_row(&h, &ctx).await;
+                let want = if charge {
+                    ("estimated", reserve)
+                } else {
+                    ("error", 0)
+                };
+                assert_eq!((row.decision.as_str(), row.cost_micros), want, "{ctx}");
+                assert_eq!(global_spent(&h), want.1, "{ctx}");
+                assert_eq!(px.connects().len(), 1, "{ctx}");
+                assert_eq!(
+                    px.closed() + px.inspected(),
+                    1,
+                    "{ctx}: closed at its point"
+                );
+                assert_eq!(dest.connections(), 0, "{ctx}: direct");
+                rows += 1;
+                if charge {
+                    charged += 1;
+                } else {
+                    released += 1;
+                }
+            }
+        }
+        child_done(
+            "tunnel-close",
+            &format!("rows={rows} released={released} charged={charged}"),
+        );
+    }
+
+    async fn stream_send_failure_child() {
+        use crate::egress::testing::{ProxyMode, StubMode, child_done, proxy, stub};
+        let mut inspected = 0;
+        for (on_vertex, body) in OPENAI_STREAM_ROUTES {
+            let ctx = format!("proxied on_vertex={on_vertex}");
+            let reserve = openai_stream_reservation(on_vertex, body).await;
+            let dest = stub(StubMode::Close).await;
+            let px = proxy(ProxyMode::Inspect(None), false).await;
+            let got = openai_stream_send(
+                Options {
+                    egress: Some(egress_proxy(&px.url("http", ""))),
+                    upstream: Some(format!("https://localhost:{}", dest.addr.port())),
+                    openai_on_vertex: on_vertex,
+                    prices: on_vertex.then(|| vec![openai_vertex_price()]),
+                    ..Options::default()
+                },
+                body,
+                &ctx,
+            )
+            .await;
+            assert_eq!(got, (reserve, "estimated".to_owned(), reserve), "{ctx}");
+            assert_eq!(px.inspected(), 1, "{ctx}");
+            assert_eq!(dest.connections(), 0, "{ctx}");
+            inspected += px.inspected();
+        }
+        child_done(
+            "stream-send-failure",
+            &format!("rows={} inspected={inspected}", OPENAI_STREAM_ROUTES.len()),
+        );
     }
 }

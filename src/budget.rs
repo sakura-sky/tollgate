@@ -432,6 +432,14 @@ impl Budgets {
             .copied()
             .unwrap_or(0)
     }
+
+    /// How many period counters exist. A reservation creates its counters
+    /// and a release leaves them at 0, so 0 means no reservation was ever
+    /// taken.
+    #[cfg(test)]
+    pub(crate) fn counter_count(&self) -> usize {
+        self.counters.lock().expect("budget lock").len()
+    }
 }
 
 #[cfg(test)]

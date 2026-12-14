@@ -476,19 +476,20 @@ The default Terraform deploys a private posture, not an open one:
   native Vertex the model id from the path is placed in the upstream URL as one
   path segment, so no character a caller sends becomes URL syntax; other routes
   use fixed upstream paths.
-- The outbound HTTP client refuses redirects (`redirect::Policy::none()`), so a
+- The outbound HTTP clients refuse redirects (`redirect::Policy::none()`), so a
   `3xx` from an upstream cannot bounce the request, and its credentials, to a
-  different host.
+  different host. This holds with an egress proxy configured too.
 - Outbound TLS is validated against the CA store in the running image, not
-  against a bundle compiled into the binary. Trust rotates when you rebase, and
-  a private CA added to the image is honoured, which is what makes the Secure
-  Web Proxy architecture below workable. The flip side is that an image without
-  CA certificates cannot reach any provider; the distroless runtime image ships
-  them, so treat a base-image change as a change to trust. The runtime base
-  image is pinned by digest, so a CA bundle update reaches the image when that
-  pinned digest is moved, which Dependabot proposes in this repository; if you
-  build from a release, move the digest yourself to take a base-image fix
-  sooner.
+  against a bundle compiled into the binary. Trust comes from the base image,
+  and a private CA added to the image is honoured, which is what lets a
+  TLS-inspecting proxy in the Secure Web Proxy architecture below work. The
+  same store validates the certificate of an `https://` egress proxy. The flip
+  side is that an image without CA certificates cannot reach any provider; the
+  distroless runtime image ships them, so treat a base-image change as a
+  change to trust. The runtime base image is pinned by digest, so a CA bundle
+  update reaches the image when that pinned digest is moved, which Dependabot
+  proposes in this repository; if you build from a release, move the digest
+  yourself to take a base-image fix sooner.
 - Secrets (database URL, API-key pepper) are read from Secret Manager by
   reference and scoped to the runtime service account per-secret, not granted
   project-wide.
@@ -522,9 +523,12 @@ which is that the *network* itself still permits arbitrary outbound TLS.
    │            │        public egress (TLS)     ┌──────────────────┐
    │            │ ─────────────────────────────► │ api.anthropic.com│
    │            │ ─────────────────────────────► │ *.googleapis.com │
-   └────────────┘                                │ metadata server  │
-                                                 └──────────────────┘
+   └────────────┘                                └──────────────────┘
 ```
+
+The GCP metadata server, which issues the service account's tokens, is not a
+public destination: Tollgate reaches it directly over plain HTTP at
+`metadata.google.internal`.
 
 Private dependencies are pinned to the VPC. Provider egress leaves over Google's
 default path; the *application* restricts destinations, the network does not.
@@ -532,20 +536,26 @@ default path; the *application* restricts destinations, the network does not.
 ### Reference architecture B: pinned egress (Secure Web Proxy)
 
 For deployments that need the network itself to enforce the destination
-allowlist (regulated environments, strict data-exfiltration controls), route all
-egress through a Secure Web Proxy (SWP) and deny everything not on the list.
+allowlist (regulated environments, strict data-exfiltration controls), route
+provider egress through a Secure Web Proxy (SWP) and deny everything not on the
+list.
 
 ```
-   ┌────────────┐   all egress via connector    ┌──────────────────────┐
+   ┌────────────┐   provider calls (CONNECT)    ┌──────────────────────┐
    │ Cloud Run  │ ────────────────────────────► │ Secure Web Proxy     │
-   │  Tollgate  │  (egress = ALL_TRAFFIC)        │  FQDN allowlist:     │
-   │            │                                │   api.anthropic.com  │
-   └────────────┘                                │   *.googleapis.com   │
-        │ private ranges                         │   metadata server    │
-        ▼                                        └───────────┬──────────┘
-   ┌──────────────────┐                                      │ allow
-   │ Cloud SQL (PSA)  │                          deny all ◄──┘
-   │ Valkey (PSC)     │                          other hosts
+   │  Tollgate  │  (egress = ALL_TRAFFIC)       │  FQDN allowlist:     │
+   │            │                               │   api.anthropic.com  │
+   │            │                               │   exact Vertex hosts │
+   │            │                               │   custom OpenAI host │
+   │            │                               └───────────┬──────────┘
+   │            │  token request, direct                    │ allow
+   │            │ ──────────────────┐           deny all ◄──┘
+   └────────────┘                   │           other hosts
+        │ private ranges            ▼
+        ▼                ┌──────────────────────┐
+   ┌──────────────────┐  │ GCP metadata server  │
+   │ Cloud SQL (PSA)  │  │ (never via the proxy)│
+   │ Valkey (PSC)     │  └──────────────────────┘
    └──────────────────┘
 ```
 
@@ -553,18 +563,42 @@ To deploy this lockdown:
 
 1. Set the Cloud Run `vpc_access` egress to `ALL_TRAFFIC` so every outbound
    flow, not just private ranges, traverses the connector.
-2. Provision a Cloud NAT on the connector subnet (public providers need a source
-   for their return path) and a Secure Web Proxy gateway
-   (`google_network_services_gateway` of type `SECURE_WEB_GATEWAY`) with a
-   `google_network_security_gateway_security_policy`.
-3. Add policy rules that **allow** TLS to `api.anthropic.com`,
-   `*.googleapis.com`, and the metadata server `169.254.169.254`, and a
-   lowest-priority rule that **denies** everything else. If you have configured
-   an OpenAI-compatible upstream with
+2. Provision a Secure Web Proxy gateway (`google_network_services_gateway` of
+   type `SECURE_WEB_GATEWAY`) with a
+   `google_network_security_gateway_security_policy`. The proxy creates its own
+   Cloud NAT gateway for its own egress. Do not add Cloud NAT for the connector
+   subnet, and leave Private Google Access off on it: either one gives the
+   workload a direct path around the proxy. Add a VPC firewall egress rule that
+   denies `0.0.0.0/0` from the connector (or Direct VPC) range, with
+   higher-priority allows only for the proxy address and port, the Cloud SQL and
+   Valkey ranges, and the private address and port of any OTLP collector inside
+   the VPC. The collector is reached directly, because the proxy carries
+   provider traffic only, and OTLP export is unencrypted gRPC. Never allow a
+   collector on a public address: that would be a direct, unencrypted path
+   around the proxy. The GCP metadata server is reached without the VPC and is
+   unaffected.
+3. Add policy rules that **allow** TLS to the host of your Anthropic base URL
+   (`api.anthropic.com` unless you have changed
+   `TOLLGATE_PROVIDERS__ANTHROPIC__BASE_URL`) and to the Vertex host for your
+   `TOLLGATE_PROVIDERS__VERTEX__LOCATION`:
+   `aiplatform.googleapis.com` for `global`,
+   `aiplatform.us.rep.googleapis.com` or `aiplatform.eu.rep.googleapis.com` for
+   `us` or `eu`, and `{region}-aiplatform.googleapis.com` for a region such as
+   `us-central1`. Add a lowest-priority rule that **denies** everything else.
+   If you have configured an OpenAI-compatible upstream with
    `TOLLGATE_PROVIDERS__OPENAI__UPSTREAM=custom`, add that host too, or every
-   request through it fails at the proxy rather than at the gateway.
-4. Point the workload at the proxy and confirm a call to any other host is
-   refused while provider calls still succeed.
+   request through it fails at the proxy rather than at the gateway. There is
+   no rule for the metadata server. The proxy carries provider calls only, and
+   Tollgate reaches everything else directly: the GCP metadata server without
+   the VPC, and Postgres, Valkey and any OTLP collector over the VPC. An OTLP
+   collector must therefore have a private address reachable inside the VPC,
+   allowed by the firewall rule in step 2.
+4. Set `TOLLGATE_PROVIDERS__EGRESS_PROXY=http://<proxy address>:<port>`. Secure
+   Web Proxy accepts plain HTTP `CONNECT` on the port chosen when it was
+   created (443 in Google's quickstart), and Tollgate requires the port, so
+   always give it. Check that the startup `info` line names the proxy, then
+   confirm that a call to any other host is refused while provider calls still
+   succeed.
 
 This is deliberately left out of the default module: it is billable, always-on
 infrastructure, and the allowlist must be validated against your own project and
@@ -576,6 +610,74 @@ Note that a pure VPC firewall cannot substitute for the proxy here: firewall
 rules match on IP, and Anthropic's API is served from a large rotating set of
 CDN addresses, so IP allowlisting can pin the Google APIs (which have a stable
 restricted VIP) but not the Anthropic path. Domain-level pinning needs SWP.
+
+#### The egress proxy setting
+
+`TOLLGATE_PROVIDERS__EGRESS_PROXY` (`providers.egress_proxy`) names an explicit
+forward proxy. Empty, the default, means direct connections. When it is set,
+every provider call, buffered and streaming, on every route, goes through it as
+an HTTP `CONNECT` tunnel; the plain-HTTP request to the GCP metadata server
+never does. Give a scheme, host and port only, and always the port:
+`http://host:port` or `https://host:port`, with the scheme in lower case. A
+single trailing `/` is accepted. Any other scheme, a missing port, port 0, a
+path, a query or a fragment is refused, and so is an `@` before the host with no
+user name or password, such as `http://@host:port`. `serve` checks the value
+before it connects to Postgres and refuses to start on a bad one, with an error
+that names the setting and never repeats the value. While a proxy is set, an
+enabled Anthropic base URL, and a custom OpenAI-compatible base URL, must be
+`https://`, or `serve` refuses to start.
+
+A user name and password are accepted only with an `https://` proxy URL, so that
+the `Proxy-Authorization` header travels inside TLS to the proxy; with `http://`
+they are refused. A URL with credentials is a secret: load it from Secret
+Manager with a `secret_key_ref` in `cloudrun.tf`, not through `provider_env`,
+which refuses it.
+
+Tollgate ignores `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their
+lower-case forms. At startup it logs one `info` line whose `egress` field is
+`direct` or the proxy as `scheme://host:port` (never the credentials), and whose
+`proxy_credentials` field is `true` or `false`, saying whether credentials were
+given. If any of those variables is set to a non-empty value, it also logs one
+`warn` whose `variables` field is a single string holding the names that are
+set, separated by commas, never their values, saying that they are ignored.
+
+**TLS inspection.** Domain allowlisting does not need TLS inspection; leave it
+off for provider hosts. With TLS inspection the proxy decrypts provider traffic:
+it sees the provider API key or access token on every request, and the full
+prompt and response. Treat the proxy, its logs and its CA key as holding those
+credentials and that data. The inspection CA added to the image can issue a
+certificate for any provider host. Inspection also changes what Tollgate can
+meter. Any non-2xx response the proxy generates itself after forwarding the
+request (for example a `502` or `504` when its upstream read times out, or a
+block page from response inspection or data-loss prevention sent with a `4xx` or
+`5xx` status) is recorded as `error` at no charge. A block page sent with a
+`2xx` status is charged as `estimated`. A key holder can trigger the no-charge
+case deliberately, by a request that generates for longer than the proxy's
+upstream timeout or whose output trips a response rule, and that spend is not
+counted against any budget. If you enable inspection anyway, the proxy's
+upstream timeout must exceed `TOLLGATE_PROVIDERS__REQUEST_TIMEOUT` for buffered
+calls, and the longest time a provider takes to start a streaming response. For
+streams it must also allow the 15-minute stream cap, and its idle timeout must
+exceed the 60 s stream idle cut. A stream cut part-way is charged its full
+reservation as `estimated`. Do not enable response blocking for provider hosts.
+
+**Tunnel limits.** Without inspection a `CONNECT` proxy cannot inject a response
+into the tunnel. A tunnel that is refused, or that closes before the TLS session
+to the provider is established (even after the proxy has answered `CONNECT` with
+`200`), is released as `error` at no charge, because no request byte can have
+reached the provider. Once that TLS session is established, a tunnel that closes
+before the response arrives is charged as possibly billed on every route,
+buffered and streaming, whether or not the request was written, because Tollgate
+cannot tell that case from one where the request reached the provider. Both
+provider clients give up on a connection that is not established within 10
+seconds, proxy tunnel and TLS handshake included, and release it (a
+`TOLLGATE_PROVIDERS__REQUEST_TIMEOUT` under 10 seconds fires first on the
+buffered client, and that request is charged as `estimated`). A proxy idle
+timeout shorter than the provider's time to first token therefore fails
+long-thinking streams and charges them, and one shorter than the 60 s stream
+idle cut can close long streams part-way. A buffered call receives nothing
+until the provider has finished, so an idle timeout shorter than the
+provider's whole response time fails and charges it too.
 
 ## Database privileges (defence in depth)
 

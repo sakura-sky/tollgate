@@ -32,6 +32,14 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Andrew Stevens"
 SPDX-License-Identifier = "MIT"
 
+# Throwaway test CA and leaf certificate for the egress proxy TLS tests; the
+# leaf key is public test material.
+[[annotations]]
+path = ["testdata/egress-proxy/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Andrew Stevens"
+SPDX-License-Identifier = "MIT"
+
 [[annotations]]
 path = [
     "README.md",

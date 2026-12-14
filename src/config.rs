@@ -94,6 +94,16 @@ pub struct ProvidersConfig {
     /// default; the mock consumes budget at zero real cost, so it is for local
     /// end-to-end testing only). The `tollgate demo` command always has it.
     pub enable_mock: bool,
+    /// An explicit egress proxy for provider traffic, as `http://host:port`
+    /// or `https://host:port`, the latter optionally with a user name and
+    /// password; empty (the default) connects directly. Environment form:
+    /// `TOLLGATE_PROVIDERS__EGRESS_PROXY`. It carries the two provider clients'
+    /// `https://` requests only: the plain `http://` GCP metadata request, and
+    /// Postgres and Redis, always connect directly. Checked by `serve` before
+    /// the database is touched; a user name or password is accepted only with
+    /// an `https://` proxy URL, and an explicit port is required. Proxy
+    /// environment variables (`HTTPS_PROXY` and the rest) are ignored.
+    pub egress_proxy: String,
     pub vertex: VertexConfig,
     pub anthropic: AnthropicConfig,
     pub openai: OpenAiConfig,
@@ -364,6 +374,7 @@ impl Default for Config {
                 request_timeout: default_provider_timeout(),
                 admission: "fast".to_string(),
                 enable_mock: false,
+                egress_proxy: String::new(),
                 vertex: VertexConfig {
                     enabled: false,
                     project: String::new(),
@@ -521,5 +532,32 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.billing.cache_rate_fallback().validate().is_ok());
         assert!(cfg.billing.long_context_tier().validate().is_ok());
+    }
+
+    /// `TOLLGATE_PROVIDERS__EGRESS_PROXY` loads into the setting. The
+    /// environment is process-wide, so a re-executed child loads the
+    /// configuration with the variable set on it alone, in an empty directory
+    /// so no `tollgate.toml` is read. Control: without the variable the
+    /// setting loads empty.
+    #[test]
+    fn egress_proxy_loads_from_the_environment_form() {
+        use crate::egress::testing::{empty_dir, run_child};
+        for (run, value) in [
+            ("config-env", "https://proxy.internal:3128"),
+            ("config-default", ""),
+        ] {
+            let dir = empty_dir(run);
+            let mut envs = vec![("TG_EGRESS_CHILD_WANT", value.to_owned())];
+            if !value.is_empty() {
+                envs.push(("TOLLGATE_PROVIDERS__EGRESS_PROXY", value.to_owned()));
+            }
+            let counts = run_child("egress::tests::ambient_env_child", run, &envs, Some(&dir));
+            let _ = std::fs::remove_dir(&dir);
+            assert_eq!(
+                counts,
+                format!("equal=true empty={}", value.is_empty()),
+                "{run}"
+            );
+        }
     }
 }

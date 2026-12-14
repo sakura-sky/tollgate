@@ -30,7 +30,12 @@ a local `.env` that points at 5432 or 6379 needs updating, and duration
 settings take one whole number and one unit (both in Changed). A custom
 OpenAI-compatible upstream whose `2xx` carries no positive integer
 `prompt_tokens` is now charged each such request's full reservation (see
-Fixed).
+Fixed). Deployments that relied on `HTTPS_PROXY` or `ALL_PROXY` must set
+`TOLLGATE_PROVIDERS__EGRESS_PROXY` before upgrading. Otherwise provider
+traffic, which earlier releases sent through that proxy, connects directly
+wherever the network allows it. A provider base URL reached over `http://`
+through `HTTP_PROXY` cannot keep that path: with `egress_proxy` set, an enabled
+Anthropic base URL and a custom OpenAI-compatible upstream must be `https://`.
 
 The Terraform module now creates Memorystore for Valkey with cluster mode
 disabled (see Fixed). The mode is fixed at creation, so `terraform apply`
@@ -224,6 +229,19 @@ plan comes from the Valkey change above. To destroy a deployment, set
   (`upstream`, `model`, `thinking`, `max_thinking_tokens`),
   `providers.openai.pin_service_tier` and
   `providers.vertex.allow_client_labels`. See `docs/OPERATIONS.md`.
+- Config: `providers.egress_proxy` (`TOLLGATE_PROVIDERS__EGRESS_PROXY`), an
+  explicit forward proxy that carries every provider call, buffered and
+  streaming. Empty, the default, means direct connections. The value is
+  `http://host:port` or `https://host:port`, with the port always given (not
+  0) and at most a single trailing `/`; a user name and password are accepted
+  with `https://` only. Anything else is refused when `serve` starts, before
+  it connects to Postgres, with an error that names the setting and never the
+  value. While a
+  proxy is set, an enabled Anthropic base URL and a custom OpenAI-compatible
+  base URL must be `https://`. A startup `info` line names the egress path,
+  direct or the proxy, without credentials. The Terraform `provider_env`
+  variable refuses a value holding a URL with a user name or password. See
+  `docs/OPERATIONS.md`, reference architecture B.
 
 ### Fixed
 
@@ -304,6 +322,11 @@ plan comes from the Valkey change above. To destroy a deployment, set
   positive integer `prompt_tokens`, which was charged that report's cost (as
   little as 1 micro), is now charged its reservation in the same way, with
   the WARN `openai stream reported no usage; charging the reservation`.
+- On the OpenAI-compatible streaming route, a connection that fails once it
+  is established (for an `https://` provider, once the TLS session is up),
+  whether or not the request was written, is now charged its reservation as
+  `estimated`, as on the buffered and Anthropic routes; earlier releases
+  released it.
 
 ### Changed
 
@@ -330,6 +353,23 @@ plan comes from the Valkey change above. To destroy a deployment, set
   `503` to every budgeted request. The check uses the keys `tollgate:probe:a`
   and `tollgate:probe:b`, so a Valkey ACL user needs access to them (a
   `~tollgate:*` key pattern covers them).
+- Provider clients now ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+  `NO_PROXY` and their lower-case forms, which earlier releases honoured,
+  including for the metadata token request; a startup warning names any that
+  are set to a non-empty value. `NO_PROXY` no longer exempts any provider
+  host; with `egress_proxy` set every provider call uses it. The proxy carries
+  provider calls only: the GCP metadata token request, Postgres, Valkey and
+  any OTLP collector are reached directly. `egress_proxy` accepts a user name
+  and password only with an `https://` proxy; such a value is a secret, so
+  load it from Secret Manager.
+- The buffered provider client now has a 10 second connect timeout, as the
+  streaming client already did, with or without an egress proxy. A connection
+  that is not established in time is released, since nothing was sent. With
+  `TOLLGATE_PROVIDERS__REQUEST_TIMEOUT` under 10 seconds, that timeout fires
+  first on the buffered client and the request is charged as `estimated`.
+- The GCP metadata token request is bounded at 10 seconds, covering the whole
+  fetch. When it expires, the request fails before anything is sent to the
+  provider and is released.
 - Breaking: duration settings (`TOLLGATE_HTTP__REQUEST_TIMEOUT`,
   `TOLLGATE_HTTP__SHUTDOWN_GRACE`, `TOLLGATE_DATABASE__ACQUIRE_TIMEOUT`,
   `TOLLGATE_RELOAD__INTERVAL`, `TOLLGATE_RETENTION__WINDOW`,
