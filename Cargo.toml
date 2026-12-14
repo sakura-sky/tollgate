@@ -65,12 +65,13 @@ time = { version = "0.3.47", default-features = false, features = ["std"] }
 #
 # - `http2`, re-enabled below. Without it every provider call is HTTP/1.1, and
 #   the highest-volume path in the product gives up connection multiplexing.
-# - `system-proxy`, still off. HTTPS_PROXY, HTTP_PROXY and NO_PROXY are ignored.
-#   That is deliberate: a spend proxy should connect to the provider it was
-#   configured with, not to whatever an ambient environment variable names. A
-#   deployment behind a mandatory egress proxy has to route at the network layer
-#   instead, which is what the Secure Web Proxy architecture in docs/OPERATIONS.md
-#   describes.
+# - `system-proxy`, still off. Turning it off does not stop reqwest reading
+#   HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY: a client builder does that
+#   unless told otherwise. The provider clients are built with `.no_proxy()`
+#   (src/egress.rs), so ambient proxy variables are ignored. That is deliberate:
+#   a spend proxy should connect to the provider it was configured with, not to
+#   whatever an ambient environment variable names. A deployment behind an
+#   egress proxy sets `providers.egress_proxy` instead.
 #
 # `stream` enables response body streaming for the SSE relay.
 #
@@ -87,6 +88,10 @@ time = { version = "0.3.47", default-features = false, features = ["std"] }
 # `tls_certs_only()`, which this code never calls, so adding it would be an
 # inert dependency and a misleading one.
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "http2", "rustls"] }
+# Used only by the egress proxy hand-off check in src/egress.rs, which runs the
+# proxy matcher reqwest itself uses on the exact string reqwest hands it. reqwest
+# already enables `client-proxy` on this crate, so this adds no crate.
+hyper-util = { version = "0.1.20", default-features = false, features = ["client-proxy"] }
 
 # Streaming relay for the OpenAI-compatible endpoint (SSE relay, filtered event by event, + metering).
 bytes = "1"
@@ -116,6 +121,12 @@ tracing-opentelemetry = "0.34"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# The TLS stub proxy in the egress proxy tests. Already in the tree through
+# reqwest, so no new package; default features would turn on rustls logging.
+# Both `ring` and `aws-lc-rs` are enabled in the tree, so the provider is named.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# `test-util` for the paused clock in the metadata timeout tests.
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 codegen-units = 1

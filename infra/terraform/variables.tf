@@ -75,7 +75,8 @@ variable "provider_env" {
 
     Do NOT put an API key here. Values land in Terraform state in plaintext.
     For Anthropic or a custom OpenAI-compatible upstream, add the key to Secret
-    Manager and reference it in cloudrun.tf the way the database URL is.
+    Manager and reference it in cloudrun.tf the way the database URL is. The
+    same applies to an egress proxy URL that carries a user name or password.
   EOT
   default     = {}
 
@@ -88,6 +89,26 @@ variable "provider_env" {
       can(regex("API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|PEPPER|CREDENTIAL|DATABASE__URL", k))
     ])
     error_message = "Do not pass credentials through provider_env: Terraform state stores them in plaintext. Put the value in Secret Manager and reference it with a secret_key_ref in cloudrun.tf, the way the database URL and the API-key pepper already are."
+  }
+
+  validation {
+    # A URL with a user name or password in any value, such as an egress proxy
+    # URL with credentials. The first rule refuses any @ after any scheme://, so
+    # it also refuses an @ later in a path, and it does not see values without
+    # ://. The second refuses any @ at all under the egress proxy key. The key
+    # is compared after removing every whitespace character anywhere in it,
+    # ignoring case and reading a dot as __. Tollgate trims Unicode whitespace
+    # from both ends of the key and from the part after the TOLLGATE_ prefix,
+    # so it reads all of those forms as the same key. Removing whitespace from
+    # the middle too refuses some keys Tollgate would not read, which is safe.
+    # The class is RE2's \s plus \pZ, vertical tab and next line, which is
+    # the Unicode whitespace set that Rust's trim uses.
+    condition = !anytrue([
+      for k, v in var.provider_env :
+      can(regex("[A-Za-z][A-Za-z0-9+.-]*://[^@]*@", v))
+      || (replace(replace(upper(k), "/[\\s\\pZ\u000B\u0085]/", ""), ".", "__") == "TOLLGATE_PROVIDERS__EGRESS_PROXY" && strcontains(v, "@"))
+    ])
+    error_message = "A provider_env value contains a URL with a user name or password. Terraform state stores it in plaintext. Put a credential-bearing egress proxy URL in Secret Manager instead."
   }
 }
 

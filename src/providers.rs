@@ -1870,11 +1870,33 @@ struct CachedToken {
     expires_at: Instant,
 }
 
+/// The GCP metadata server's token endpoint.
+///
+/// Plain `http://` on purpose: the provider clients are built with
+/// `.no_proxy()` and take the egress proxy through `Proxy::https` only, so this
+/// request, and the OAuth token in its response, always go direct and never
+/// reach the proxy. Changing the scheme, the proxy kind or the `.no_proxy()`
+/// call is a security change. Guarded by
+/// `metadata_token_url_is_the_plain_http_metadata_server`,
+/// `metadata_request_is_not_proxied` and
+/// `vertex_token_requests_go_direct_while_provider_calls_use_the_proxy`.
+const METADATA_TOKEN_URL: &str =
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
+
+/// Bound on the whole metadata token fetch: send, body and token. Without it
+/// the fetch has the buffered client's total (600 s by default), or none on
+/// the streaming client, and a request waits that long before anything is
+/// sent to the provider.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Source of a GCP OAuth access token: a static token (testing) or the GCP
 /// metadata server (Workload Identity on Cloud Run / GCE), cached until expiry.
 pub struct TokenSource {
     r#static: Option<String>,
     cache: Mutex<Option<CachedToken>>,
+    /// Where `token` fetches from instead of [`METADATA_TOKEN_URL`].
+    #[cfg(test)]
+    metadata_url: Option<String>,
 }
 
 impl TokenSource {
@@ -1887,10 +1909,19 @@ impl TokenSource {
                 Some(static_token)
             },
             cache: Mutex::new(None),
+            #[cfg(test)]
+            metadata_url: None,
         }
     }
 
-    async fn token(&self, http: &reqwest::Client) -> Result<String, ProviderError> {
+    /// Point the metadata fetch at a local stub.
+    #[cfg(test)]
+    pub(crate) fn with_metadata_url(mut self, url: String) -> Self {
+        self.metadata_url = Some(url);
+        self
+    }
+
+    pub(crate) async fn token(&self, http: &reqwest::Client) -> Result<String, ProviderError> {
         if let Some(t) = &self.r#static {
             return Ok(t.clone());
         }
@@ -1905,28 +1936,38 @@ impl TokenSource {
                 return Ok(c.value.clone());
             }
         }
+        #[cfg(test)]
+        let url = self.metadata_url.as_deref().unwrap_or(METADATA_TOKEN_URL);
+        #[cfg(not(test))]
+        let url = METADATA_TOKEN_URL;
         // Fetch from the metadata server (no lock held across the await).
-        let resp = http
-            .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
-            .header("Metadata-Flavor", "Google")
-            .send()
+        let fetch = async {
+            let resp = http
+                .get(url)
+                .header("Metadata-Flavor", "Google")
+                .send()
+                .await
+                .map_err(|e| ProviderError::Upstream(format!("metadata token fetch: {e}")))?;
+            let json: Value = resp
+                .json()
+                .await
+                .map_err(|e| ProviderError::Upstream(format!("metadata token parse: {e}")))?;
+            let value = json
+                .get("access_token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ProviderError::Upstream("no access_token from metadata server".to_owned())
+                })?
+                .to_owned();
+            let ttl = json
+                .get("expires_in")
+                .and_then(Value::as_u64)
+                .unwrap_or(3600);
+            Ok::<_, ProviderError>((value, ttl))
+        };
+        let (value, ttl) = tokio::time::timeout(METADATA_TIMEOUT, fetch)
             .await
-            .map_err(|e| ProviderError::Upstream(format!("metadata token fetch: {e}")))?;
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| ProviderError::Upstream(format!("metadata token parse: {e}")))?;
-        let value = json
-            .get("access_token")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                ProviderError::Upstream("no access_token from metadata server".to_owned())
-            })?
-            .to_owned();
-        let ttl = json
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .unwrap_or(3600);
+            .map_err(|_| ProviderError::Upstream("metadata token fetch timed out".to_owned()))??;
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedToken {
             value: value.clone(),
             expires_at: Instant::now() + Duration::from_secs(ttl),
@@ -2934,6 +2975,14 @@ impl OpenAiProvider {
         self
     }
 
+    /// Replace the token source (a metadata stub instead of Google's).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_tokens(mut self, tokens: TokenSource) -> Self {
+        self.tokens = tokens;
+        self
+    }
+
     /// Whether this adapter fronts Vertex's OpenAI-compatible endpoint.
     fn fronts_vertex(&self) -> bool {
         self.vertex
@@ -3098,7 +3147,13 @@ impl OpenAiProvider {
     /// meters usage from the relayed chunks. Uses the no-total-timeout client.
     ///
     /// # Errors
-    /// [`ProviderError::Upstream`] if the upstream call fails.
+    /// [`ProviderError::Upstream`] if the token fetch fails, or the send fails
+    /// as a connect failure, before the TLS session with the provider is
+    /// established (through an egress proxy, also a tunnel that closes before
+    /// that session is up); no request byte can have reached the provider. A
+    /// send failure once that session is established is
+    /// [`ProviderError::MeteringFailed`], charged as possibly billed, whether
+    /// or not the request was written.
     pub async fn forward_stream(&self, body: &str) -> Result<reqwest::Response, ProviderError> {
         let payload = self.build_payload(body, true)?;
         let token = self.tokens.token(&self.stream_http).await?;
@@ -3109,7 +3164,7 @@ impl OpenAiProvider {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| ProviderError::Upstream(e.to_string()))
+            .map_err(|e| classify_transport_error(&e))
     }
 }
 
@@ -6749,6 +6804,294 @@ mod tests {
                 .parse_request("chat/completions", custom)
                 .is_ok()
         );
+    }
+
+    /// The metadata URL is main's plain `http://` metadata server URL: with
+    /// `Proxy::https` on the provider clients that is what keeps the token
+    /// request, and the token, away from the egress proxy.
+    #[test]
+    fn metadata_token_url_is_the_plain_http_metadata_server() {
+        assert!(METADATA_TOKEN_URL.starts_with("http://"));
+        assert_eq!(
+            METADATA_TOKEN_URL,
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+        );
+    }
+
+    fn egress_proxy(value: &str) -> crate::egress::EgressProxy {
+        crate::egress::EgressProxy::parse(value)
+            .expect("parses")
+            .expect("a proxy")
+    }
+
+    fn default_providers() -> crate::config::ProvidersConfig {
+        crate::config::Config::default().providers
+    }
+
+    const VERTEX_BODY: &str = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":16}}"#;
+    const VERTEX_REST: &str = "publishers/google/models/gemini-3.8-flash:generateContent";
+
+    /// A native Vertex call with a proxy set: the token request goes straight
+    /// to the metadata server and the provider call to the proxy. Control:
+    /// both stubs count, and the destination is never reached directly.
+    #[tokio::test]
+    async fn vertex_token_requests_go_direct_while_provider_calls_use_the_proxy() {
+        use crate::egress::testing::{ProxyMode, StubMode, http_reply, proxy, stub};
+        let metadata = stub(StubMode::Reply(http_reply(
+            "200 OK",
+            "application/json",
+            r#"{"access_token":"tok","expires_in":3600}"#,
+        )))
+        .await;
+        let dest = stub(StubMode::Close).await;
+        let px = proxy(ProxyMode::Refuse, false).await;
+        let egress = egress_proxy(&px.url("http", ""));
+        let (http, _) =
+            crate::egress::provider_clients(&default_providers(), Some(&egress)).expect("clients");
+        let base = VertexProvider::new(http, "p".to_owned(), "global".to_owned(), String::new())
+            .expect("valid base")
+            .with_base(format!("https://localhost:{}/v1/", dest.addr.port()));
+        let provider = VertexProvider {
+            tokens: TokenSource::new(String::new())
+                .with_metadata_url(format!("{}/token", metadata.url("http"))),
+            ..base
+        };
+        let parsed = provider
+            .parse_request(VERTEX_REST, VERTEX_BODY)
+            .expect("parses");
+        let err = provider
+            .forward(VERTEX_REST, VERTEX_BODY, &parsed)
+            .await
+            .expect_err("the proxy refuses the tunnel");
+        assert!(matches!(err, ProviderError::Upstream(_)), "{err:?}");
+        assert_eq!(metadata.requests(), 1, "token fetched directly");
+        let connects = px.connects();
+        assert_eq!(connects.len(), 1, "{connects:?}");
+        assert!(
+            connects[0].starts_with(&format!("CONNECT localhost:{} ", dest.addr.port())),
+            "{connects:?}"
+        );
+        assert_eq!(dest.connections(), 0);
+    }
+
+    /// A metadata server that has the request, or has sent headers and part
+    /// of the body, and then goes silent. Signals once it has got that far.
+    async fn stalled_metadata(
+        stalled_body: bool,
+        answer: bool,
+    ) -> (String, tokio::sync::oneshot::Receiver<()>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            crate::egress::testing::read_message(&mut s)
+                .await
+                .expect("request");
+            if answer {
+                let body = r#"{"access_token":"tok","expires_in":3600}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(reply.as_bytes()).await.unwrap();
+            } else if stalled_body {
+                s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"access_\"",
+                )
+                .await
+                .unwrap();
+            }
+            let _ = tx.send(());
+            let mut sink = [0u8; 64];
+            while matches!(
+                tokio::io::AsyncReadExt::read(&mut s, &mut sink).await,
+                Ok(n) if n > 0
+            ) {}
+        });
+        (format!("http://{addr}/token"), rx)
+    }
+
+    /// Advance the paused clock to `at` and let spawned tasks run.
+    async fn advance_to(at: tokio::time::Instant, handle: &tokio::task::JoinHandle<impl Sized>) {
+        let now = tokio::time::Instant::now();
+        if at > now {
+            tokio::time::advance(at - now).await;
+        }
+        for _ in 0..16 {
+            if handle.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The whole metadata fetch (send, body and token) is bounded at 10 s on
+    /// both clients, also when the server stalls part-way through the body.
+    /// Each row runs on its own runtime, in real time until the stub has the
+    /// request, then on a paused clock measured from the moment the fetch
+    /// started: still running 1 ms after the pause and at 9,999 ms, finished
+    /// by 10,100 ms, with the timeout's own message. The upper bound leaves
+    /// room for the real time between that start and the moment the timeout
+    /// is armed, which grows under CPU load. Control: the same rows
+    /// with a server that answers return the token.
+    #[test]
+    fn metadata_token_fetch_is_bounded_at_ten_seconds() {
+        assert_eq!(METADATA_TIMEOUT, Duration::from_secs(10));
+        for buffered in [true, false] {
+            for stalled_body in [false, true] {
+                for answer in [false, true] {
+                    let row =
+                        format!("buffered={buffered} stalled_body={stalled_body} answer={answer}");
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        let (url, ready) = stalled_metadata(stalled_body, answer).await;
+                        let (http, stream_http) =
+                            crate::egress::provider_clients(&default_providers(), None)
+                                .expect("clients");
+                        let client = if buffered { http } else { stream_http };
+                        let tokens = TokenSource::new(String::new()).with_metadata_url(url);
+                        let start = tokio::time::Instant::now();
+                        let handle = tokio::spawn(async move { tokens.token(&client).await });
+                        ready.await.expect("the stub has the request");
+                        if answer {
+                            let token = handle.await.unwrap().expect(&row);
+                            assert_eq!(token, "tok", "{row}");
+                            return;
+                        }
+                        if stalled_body {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        tokio::time::pause();
+                        let t0 = tokio::time::Instant::now();
+                        advance_to(t0 + Duration::from_millis(1), &handle).await;
+                        assert!(
+                            !handle.is_finished(),
+                            "{row}: finished 1 ms after the pause"
+                        );
+                        advance_to(start + Duration::from_millis(9_999), &handle).await;
+                        assert!(!handle.is_finished(), "{row}: finished before 10 s");
+                        advance_to(start + Duration::from_millis(10_100), &handle).await;
+                        assert!(handle.is_finished(), "{row}: still running after 10 s");
+                        let err = handle.await.unwrap().expect_err(&row);
+                        match err {
+                            ProviderError::Upstream(m) => {
+                                assert_eq!(m, "metadata token fetch timed out", "{row}");
+                            }
+                            other => panic!("{row}: {other:?}"),
+                        }
+                        let elapsed = tokio::time::Instant::now() - start;
+                        assert!(
+                            elapsed <= Duration::from_millis(10_100),
+                            "{row}: {elapsed:?}"
+                        );
+                        assert!(
+                            tokio::time::Instant::now() - t0 < Duration::from_secs(11),
+                            "{row}"
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    /// A proxy that accepts and never answers fails as a connect failure,
+    /// which is released. Control: a proxy that completes `CONNECT`, after
+    /// which the destination reads the whole request and closes without
+    /// answering, is possibly billed (`MeteringFailed`, charged). The control
+    /// needs a TLS destination the client trusts, so it runs in a child with
+    /// the test CA.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn silent_proxy_fails_as_connect_and_releases() {
+        use crate::egress::testing::{ProxyMode, StubMode, TEST_CA, proxy, run_child, stub};
+        let dest = stub(StubMode::Close).await;
+        let px = proxy(ProxyMode::Silent, false).await;
+        let egress = egress_proxy(&px.url("http", ""));
+        let (http, stream_http) = crate::egress::provider_clients_with_connect_timeout(
+            &default_providers(),
+            Some(&egress),
+            Duration::from_secs(1),
+        )
+        .expect("clients");
+        let err = http
+            .post(dest.url("https"))
+            .body("{}")
+            .send()
+            .await
+            .expect_err("the proxy never answers");
+        assert!(err.is_connect(), "{err:?}");
+        assert!(matches!(
+            classify_transport_error(&err),
+            ProviderError::Upstream(_)
+        ));
+        let provider =
+            OpenAiProvider::custom(http, stream_http, dest.url("https"), "test-key".to_owned());
+        let body = r#"{"model":"m","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#;
+        let parsed = provider.parse_request("chat/completions", body).unwrap();
+        let err = provider
+            .forward("chat/completions", body, &parsed)
+            .await
+            .expect_err("the proxy never answers");
+        assert!(matches!(err, ProviderError::Upstream(_)), "{err:?}");
+        assert_eq!(px.connections(), 2);
+        assert_eq!(dest.connections(), 0);
+
+        let counts = tokio::task::spawn_blocking(|| {
+            run_child(
+                "egress::tests::ambient_env_child",
+                "read-then-close",
+                &[("SSL_CERT_FILE", TEST_CA.to_owned())],
+                None,
+            )
+        })
+        .await
+        .expect("child joins");
+        assert_eq!(counts, "class=metering_failed requests=1");
+    }
+
+    /// The production connect timeout (10 s) holds on both clients, direct
+    /// (a destination that accepts TCP and never answers the TLS handshake)
+    /// and through a proxy that never answers. Each ends as a connect
+    /// failure, released, after 10 s of virtual time. Control: the direct
+    /// case shows it holds with no proxy set.
+    #[tokio::test(start_paused = true)]
+    async fn connect_timeout_applies_to_both_clients_direct_and_proxied() {
+        use crate::egress::testing::{ProxyMode, StubMode, proxy, stub};
+        let silent_dest = stub(StubMode::Hold).await;
+        let dest = stub(StubMode::Close).await;
+        let px = proxy(ProxyMode::Silent, false).await;
+        let egress = egress_proxy(&px.url("http", ""));
+        let direct = crate::egress::provider_clients(&default_providers(), None).expect("clients");
+        let proxied =
+            crate::egress::provider_clients(&default_providers(), Some(&egress)).expect("clients");
+        let cases = [
+            ("http direct", &direct.0, silent_dest.url("https")),
+            ("stream_http direct", &direct.1, silent_dest.url("https")),
+            ("http proxied", &proxied.0, dest.url("https")),
+            ("stream_http proxied", &proxied.1, dest.url("https")),
+        ];
+        for (case, client, url) in cases {
+            let start = tokio::time::Instant::now();
+            let err = tokio::time::timeout(Duration::from_secs(20), client.get(url).send())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: no connect timeout"))
+                .expect_err(case);
+            let elapsed = start.elapsed();
+            assert!(err.is_connect(), "{case}: {err:?}");
+            assert!(matches!(
+                classify_transport_error(&err),
+                ProviderError::Upstream(_)
+            ));
+            assert!(
+                elapsed >= Duration::from_secs(10) && elapsed <= Duration::from_millis(10_010),
+                "{case}: {elapsed:?}"
+            );
+        }
+        assert_eq!(dest.connections(), 0);
     }
 
     #[test]
