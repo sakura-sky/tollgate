@@ -73,9 +73,10 @@ resource "google_memorystore_instance" "cache" {
     "maxmemory-policy" = "noeviction"
   }
 
-  # Unlike Cloud SQL (deletion_protection = true), the cache carries no durable
-  # state: it is fully reconstructable from the Postgres ledger on the next boot,
-  # so deletion protection is intentionally off to keep teardown simple.
+  # Unlike Cloud SQL (protected by var.deletion_protection), the cache carries
+  # no durable state: it is fully reconstructable from the Postgres ledger on
+  # the next boot, so deletion protection is intentionally off to keep teardown
+  # simple.
   deletion_protection_enabled = false
   labels                      = var.labels
 

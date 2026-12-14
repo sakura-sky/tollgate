@@ -18,6 +18,10 @@ resource "google_sql_database_instance" "main" {
   ]
 
   settings {
+    # PostgreSQL 16 defaults to Enterprise Plus. Of its tiers, this module can
+    # use only db-perf-optimized-N-* (the others need Hyperdisk); every other
+    # tier it supports is an Enterprise tier (see var.cloud_sql_tier).
+    edition           = startswith(var.cloud_sql_tier, "db-perf-optimized-") ? "ENTERPRISE_PLUS" : "ENTERPRISE"
     tier              = var.cloud_sql_tier
     availability_type = "ZONAL"
     disk_type         = "PD_SSD"
@@ -38,16 +42,29 @@ resource "google_sql_database_instance" "main" {
     user_labels = var.labels
   }
 
-  deletion_protection = true
+  deletion_protection = var.deletion_protection
 }
 
+# The database and its user go with the instance. Without ABANDON, destroy
+# tries to drop them first, and Postgres refuses: a database with open
+# connections, a role that owns tables.
 resource "google_sql_database" "tollgate" {
-  name     = "tollgate"
-  instance = google_sql_database_instance.main.name
+  name            = "tollgate"
+  instance        = google_sql_database_instance.main.name
+  deletion_policy = "ABANDON"
+
+  lifecycle {
+    # google provider 6.x sends an update to Cloud SQL when only
+    # deletion_policy changes, and Cloud SQL refuses any database update for
+    # PostgreSQL. Ignoring it keeps an existing deployment's plan clean; a new
+    # deployment still gets ABANDON when the database is created.
+    ignore_changes = [deletion_policy]
+  }
 }
 
 resource "google_sql_user" "app" {
-  name     = "tollgate"
-  instance = google_sql_database_instance.main.name
-  password = random_password.db_password.result
+  name            = "tollgate"
+  instance        = google_sql_database_instance.main.name
+  password        = random_password.db_password.result
+  deletion_policy = "ABANDON"
 }

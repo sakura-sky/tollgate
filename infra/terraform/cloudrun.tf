@@ -135,9 +135,21 @@ resource "google_cloud_run_v2_service" "gateway" {
     google_secret_manager_secret_version.api_key_pepper,
     google_secret_manager_secret_iam_member.db_url_accessor,
     google_secret_manager_secret_iam_member.api_key_pepper_accessor,
+    google_artifact_registry_repository.tollgate,
   ]
 
+  # Protected with the Cloud SQL instance. The service is destroyed before
+  # everything it depends on, so while protection is on, `terraform destroy`
+  # stops here, before the secrets, Valkey, the registry or the database go.
+  deletion_protection = var.deletion_protection
+
   lifecycle {
+    # The API reports a service-level scaling block the module does not set,
+    # which google provider 6.x shows as a change on every plan (fixed upstream
+    # in 7.13.0). Instance counts are set per revision in
+    # template.scaling above.
+    ignore_changes = [scaling]
+
     precondition {
       condition     = length(local.valkey_primary_addresses) == 1
       error_message = "Expected exactly one primary endpoint on the Memorystore for Valkey instance."

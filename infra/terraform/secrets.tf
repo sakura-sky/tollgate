@@ -19,13 +19,22 @@ resource "google_secret_manager_secret" "db_url" {
   depends_on = [google_project_service.services]
 }
 
+# The password is URL-encoded: characters such as `#`, `?` and `%` would
+# otherwise break the URL. urlencode turns a space into `+`, which the
+# gateway's Postgres driver does not decode; the generated password never
+# contains a space. A new version is created before the old one is destroyed,
+# so the secret always has a usable latest version.
 resource "google_secret_manager_secret_version" "db_url" {
   secret = google_secret_manager_secret.db_url.id
   secret_data = format(
     "postgres://tollgate:%s@%s:5432/tollgate?sslmode=require",
-    random_password.db_password.result,
+    urlencode(random_password.db_password.result),
     google_sql_database_instance.main.private_ip_address,
   )
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 # Server-side pepper for API-key HMAC. Must be a fixed secret (>=16 bytes) and

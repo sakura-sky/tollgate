@@ -51,6 +51,16 @@ the new revision fails its startup probe and does not take traffic. `serve` now
 refuses to start against any Valkey that rejects a script touching two keys
 with `CROSSSLOT`, or that fails that check for another reason (see Changed).
 
+Two of the further Terraform fixes (see Fixed) change an existing deployment in
+place. For them, `terraform plan` replaces the database URL secret version (the
+new one is created before the old one is deleted; the password is the same, now
+URL-encoded) and sets `deletion_policy = "ABANDON"` on the Cloud SQL user and
+on the private services connection. They do not change the Cloud SQL instance
+or database, or deploy a Cloud Run revision. Running instances keep the URL
+they started with, and new instances read the new version. Anything else in the
+plan comes from the Valkey change above. To destroy a deployment, set
+`deletion_protection = false` and apply first (see Changed).
+
 ### Security
 
 - Every request to `/v1`, any path under `/v1/`, and any path under `/console/`
@@ -225,6 +235,33 @@ with `CROSSSLOT`, or that fails that check for another reason (see Changed).
   `mode = "CLUSTER_DISABLED"`, and picks the instance's primary address by its
   connection type rather than by its position in the list, failing the apply
   unless exactly one primary is found.
+- A fresh Terraform deploy with the default `db-f1-micro` tier failed, since
+  v0.0.1: the module set no Cloud SQL edition, and with none set Cloud SQL
+  creates a PostgreSQL 16 instance as Enterprise Plus, which refuses that tier. The module
+  sets the edition from the tier: Enterprise Plus for tiers starting
+  `db-perf-optimized-`, Enterprise for everything else. Tiers that need Hyperdisk (the C4A, C4, C4D
+  and N4 series) are not supported, because the module uses an SSD persistent
+  disk; the `cloud_sql_tier` description says so.
+- The database password went into the database URL secret unencoded. A
+  generated password containing `#` or `?` gave a URL the gateway could not
+  parse, and one containing `%` followed by two hex digits gave the wrong
+  password, so the gateway did not boot. That was more than half of generated
+  passwords, since v0.0.1. The module now URL-encodes the password in
+  the secret; the password itself is unchanged.
+- `terraform destroy` could not complete. Since v0.0.1, Cloud SQL refused to
+  drop the database while connections were open and the `tollgate` user once it
+  owned tables, the private services connection could not be deleted for
+  several hours after the instance, and Cloud Run's provider-default deletion
+  protection refused the service with no way to turn it off. The database, the
+  user and the connection now carry `deletion_policy = "ABANDON"`, and Cloud
+  Run's protection follows the new `deletion_protection` variable;
+  `docs/OPERATIONS.md` has the steps. On a deployment created before
+  this release, the database keeps its old setting, so its teardown needs one
+  `terraform state rm`, also in `docs/OPERATIONS.md`.
+- Every `terraform plan` proposed an in-place update to the Cloud Run service
+  that changed nothing, because the provider reads back a service-level
+  `scaling` block the module does not set. The module ignores changes to that
+  block until it can require a provider that fixes this (7.13.0).
 - A key store that cannot answer (Postgres down, the lookup pool exhausted, a
   lookup over its deadline) is a `503` with `x-tollgate-reason: backend_error`,
   not a `401`. A lookup that hit a schema mismatch is the same `503` rather than
@@ -276,6 +313,12 @@ with `CROSSSLOT`, or that fails that check for another reason (see Changed).
   `desired_psc_auto_connections`, which on a cluster-mode-disabled instance
   makes every `terraform plan` propose replacing the instance. The lock file
   already selects 6.50.0.
+- The Terraform module has a `deletion_protection` variable (default `true`)
+  for the Cloud SQL instance and the Cloud Run service, which were always
+  protected. While it is `true`, `terraform destroy` is refused at the Cloud
+  Run service, before anything holding data is deleted. Set it to `false` and
+  apply before `terraform destroy`. A first deploy also needs it `false` until
+  the service has started; the README has the sequence.
 - `serve` refuses to start against a Valkey that rejects a script touching two
   keys, which is what a server in cluster mode does, and says so. A server that
   gives a reply only a cluster sends (`CLUSTERDOWN`, `TRYAGAIN`) is refused the
