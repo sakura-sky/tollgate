@@ -607,6 +607,8 @@ The Terraform module under [`infra/terraform/`](./infra/terraform/) provisions t
 
 See [`docs/OPERATIONS.md`](./docs/OPERATIONS.md) for persistence, egress hardening, and reference architectures.
 
+For the first deploy, set `deletion_protection = false` in `terraform.tfvars` before you apply; the migration steps below say why, and when to set it back.
+
 ```bash
 cd infra/terraform
 cp example.tfvars terraform.tfvars   # then edit
@@ -615,6 +617,8 @@ terraform apply
 ```
 
 `region` is a required variable with no default. Pick the region closest to your customers and to the Vertex models you intend to call.
+
+The Cloud SQL instance and the Cloud Run service are protected from `terraform destroy` while `deletion_protection` is `true`, the default. To remove a deployment, set it to `false`, run `terraform apply`, then `terraform destroy`; [`docs/OPERATIONS.md`](./docs/OPERATIONS.md) has the details.
 
 Two things `terraform apply` does not do, both of which will stop a first deploy dead:
 
@@ -625,7 +629,18 @@ TOLLGATE_DATABASE__URL="$(gcloud secrets versions access latest --secret=<prefix
   tollgate admin migrate
 ```
 
-Run it before the first deploy, and again before any deploy that adds a migration.
+On a fresh deployment the first `terraform apply` therefore fails at the Cloud
+Run service, and Terraform marks the service for replacement, which its
+deletion protection refuses. So deploy the first time with
+`deletion_protection = false`, run the migration, run `terraform apply` again
+to replace the service, then set `deletion_protection` back to `true` and
+apply. If the first apply already failed with protection on, set it to
+`false`, run `terraform untaint google_cloud_run_v2_service.gateway` and
+`terraform apply` (it saves the setting, then reports the failed service
+again), run the migration, run
+`terraform apply -replace=google_cloud_run_v2_service.gateway`, then set
+`deletion_protection` back to `true` and apply. Run the migration again before
+any deploy that adds one.
 Migration 0011 stores per-key budget ids in canonical form and can refuse,
 listing the rows, if an id is not a UUID or two budgets name one key and period.
 Budgets that were silently never enforced start enforcing once each instance

@@ -24,8 +24,26 @@ variable "image" {
 
 variable "cloud_sql_tier" {
   type        = string
-  description = "Cloud SQL machine tier."
+  description = <<-EOT
+    Cloud SQL machine tier. A tier starting db-perf-optimized- gives an
+    Enterprise Plus instance; any other tier (shared core such as db-f1-micro,
+    or db-custom-*) gives an Enterprise instance. Tiers that need Hyperdisk
+    (C4A, C4, C4D, N4) are not supported, because the module uses an SSD
+    persistent disk.
+  EOT
   default     = "db-f1-micro"
+}
+
+variable "deletion_protection" {
+  type        = bool
+  description = <<-EOT
+    Stops Terraform from deleting the Cloud SQL instance, which holds the spend
+    ledger, and the Cloud Run service, so that `terraform destroy` is refused
+    before anything holding data is deleted. Set it to false and apply before
+    `terraform destroy`. Terraform-side only: deletion from the console or
+    gcloud is not blocked.
+  EOT
+  default     = true
 }
 
 variable "cloud_sql_disk_size_gb" {

@@ -668,3 +668,54 @@ rows with a bare model id match no request" names those models, at startup and
 whenever the set changes on reload. Re-price each as `google/<id>`
 (`admin price set --provider openai --model google/<id>`) and remove the bare
 row.
+
+## Removing a Terraform deployment
+
+The Cloud SQL instance holds the ledger, the keys and the budgets. While the
+`deletion_protection` variable is `true`, the default, the module protects the
+instance and the Cloud Run service, and `terraform destroy` stops with an
+error at the service. Terraform destroys the service before everything it
+depends on, so the error comes before the secrets, Valkey, the image registry
+or the database are touched. Only what depends on the service can go first,
+such as the public invoker binding when `allow_public_invoke` is set; running
+`terraform apply` puts it back.
+
+To remove a deployment:
+
+1. Set `deletion_protection = false` in `terraform.tfvars` and run
+   `terraform apply`. No resource is deleted or replaced. If a first apply
+   failed and left the service tainted, run
+   `terraform untaint google_cloud_run_v2_service.gateway` before this apply.
+   If the gateway is not healthy, this apply can end with an error about the
+   service after it has saved the setting; go on to step 2.
+2. Run `terraform destroy`.
+
+The variable is Terraform's guard only. It does not turn on Cloud SQL's own
+deletion protection (`deletion_protection_enabled`), which the module leaves
+off, so the instance can still be deleted from the console or with `gcloud`.
+
+The database and the `tollgate` user carry `deletion_policy = "ABANDON"`.
+Postgres refuses to drop a role that owns tables, or a database with open
+connections, so Terraform removes them from its state without dropping them,
+and they go when the instance does. The same setting means that a targeted
+destroy of only the database or the user, or a change to its name, leaves the
+old one in the instance; drop it by hand if the instance is staying.
+
+A deployment created before the module set this keeps `DELETE` on the database,
+because the module ignores later changes to that setting (the `hashicorp/google`
+provider 6.x would send Cloud SQL an update it refuses). For such a deployment,
+run this between the two steps above:
+
+```bash
+terraform state rm google_sql_database.tollgate
+```
+
+It only removes the database from Terraform's state; the database goes when the
+instance is deleted.
+
+The private services connection to Google's service producer network also
+carries `deletion_policy = "ABANDON"`. Google keeps that connection in use for
+at least several hours after the Cloud SQL instance is deleted, and refuses to
+delete it until then ("Producer services ... are still using this
+connection"), so Terraform removes it from its state and deletes the VPC
+network, which removes the connection with it.
