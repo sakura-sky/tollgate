@@ -355,13 +355,13 @@ plan comes from the Valkey change above. To destroy a deployment, set
   `~tollgate:*` key pattern covers them).
 - Provider clients now ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
   `NO_PROXY` and their lower-case forms, which earlier releases honoured,
-  including for the metadata token request; a startup warning names any that
-  are set to a non-empty value. `NO_PROXY` no longer exempts any provider
-  host; with `egress_proxy` set every provider call uses it. The proxy carries
-  provider calls only: the GCP metadata token request, Postgres, Valkey and
-  any OTLP collector are reached directly. `egress_proxy` accepts a user name
-  and password only with an `https://` proxy; such a value is a secret, so
-  load it from Secret Manager.
+  including for the metadata token request; a warning at startup, before
+  `serve` connects to Postgres, names any that are set to a non-empty value.
+  `NO_PROXY` no longer exempts any provider host; with `egress_proxy` set
+  every provider call uses it. The proxy carries provider calls only: the GCP
+  metadata token request, Postgres, Valkey and any OTLP collector are reached
+  directly. `egress_proxy` accepts a user name and password only with an
+  `https://` proxy; such a value is a secret, so load it from Secret Manager.
 - The buffered provider client now has a 10 second connect timeout, as the
   streaming client already did, with or without an egress proxy. A connection
   that is not established in time is released, since nothing was sent. With

@@ -223,8 +223,9 @@ fn handoff_agrees(
 /// The buffered and the streaming provider clients, `(http, stream_http)`.
 ///
 /// # Errors
-/// A fixed message if a client cannot be built; the underlying error is not
-/// shown, because it can carry the proxy URL.
+/// If a client cannot be built: with an egress proxy, a fixed message, because
+/// the underlying error may carry the proxy URL; without one, the underlying
+/// error with context.
 pub fn provider_clients(
     providers: &ProvidersConfig,
     egress: Option<&EgressProxy>,
@@ -270,12 +271,7 @@ fn build_provider_clients(
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(connect_timeout))
     };
-    let build_failed = || {
-        anyhow::anyhow!(
-            "building the provider HTTP clients failed; the cause is not shown because it \
-             can carry TOLLGATE_PROVIDERS__EGRESS_PROXY"
-        )
-    };
+    let build_failed = |e: reqwest::Error| client_build_error(e, egress.is_some());
 
     let http = builder()?
         // The PROVIDER timeout, not the local-route one. A non-streaming LLM
@@ -283,14 +279,31 @@ fn build_provider_clients(
         // full large response.
         .timeout(providers.request_timeout)
         .build()
-        .map_err(|_| build_failed())?;
+        .map_err(build_failed)?;
 
     // Streaming client for the OpenAI SSE relay: NO total request timeout (a total
     // deadline would sever long streams mid-body), only a connect timeout.
     // Redirects stay disabled (credential protection). Per-read idle timeout and a
     // max stream duration are enforced by the relay task.
-    let stream_http = builder()?.build().map_err(|_| build_failed())?;
+    let stream_http = builder()?.build().map_err(build_failed)?;
     Ok((http, stream_http))
+}
+
+/// The error for a provider HTTP client that failed to build. With a proxy set
+/// the cause is replaced by fixed text, because it may carry
+/// `TOLLGATE_PROVIDERS__EGRESS_PROXY`; without one it is kept.
+fn client_build_error<E>(err: E, proxy_set: bool) -> anyhow::Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if proxy_set {
+        anyhow::anyhow!(
+            "building the provider HTTP clients failed; the cause is not shown because it \
+             may carry TOLLGATE_PROVIDERS__EGRESS_PROXY"
+        )
+    } else {
+        anyhow::Error::new(err).context("building the provider HTTP clients failed")
+    }
 }
 
 /// Proxy variables reqwest would otherwise read, upper and lower case.
@@ -1627,5 +1640,25 @@ mod tests {
             "read-then-close",
             &format!("class={class} requests={}", px.inspected()),
         );
+    }
+}
+
+#[cfg(test)]
+mod build_error_tests {
+    /// Without a proxy the client's build error cannot carry one, so its cause
+    /// is kept; with a proxy it is replaced by fixed text. Control: the same
+    /// error with a proxy set loses the marker.
+    #[test]
+    fn client_build_error_keeps_the_cause_only_without_a_proxy() {
+        let cause = || std::io::Error::other("CAUSEMARK");
+        let direct = format!("{:#}", super::client_build_error(cause(), false));
+        assert!(direct.contains("CAUSEMARK"), "{direct}");
+        assert!(
+            direct.contains("building the provider HTTP clients failed"),
+            "{direct}"
+        );
+        let proxied = format!("{:#}", super::client_build_error(cause(), true));
+        assert!(!proxied.contains("CAUSEMARK"), "{proxied}");
+        assert!(proxied.contains("the cause is not shown"), "{proxied}");
     }
 }

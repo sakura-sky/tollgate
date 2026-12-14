@@ -568,6 +568,10 @@ pub async fn serve(cfg: Config) -> Result<()> {
             );
         }
     }
+    // Logged now, before the first network connection, so a boot that later
+    // stops at Postgres or Valkey still shows the egress path and any ignored
+    // proxy variables.
+    crate::egress::log_egress(egress.as_ref(), &crate::egress::ambient_proxy_variables());
     // Per-model rules and the gs:// allowlist: config errors, so they are
     // refused here, before the database is touched.
     let thinking_rules = crate::providers::ThinkingRules::from_config(&cfg.providers.models)
@@ -658,7 +662,6 @@ pub async fn serve(cfg: Config) -> Result<()> {
     spawn_maintenance_task(db.clone(), cfg.retention.window);
 
     let (http, stream_http) = crate::egress::provider_clients(&cfg.providers, egress.as_ref())?;
-    crate::egress::log_egress(egress.as_ref(), &crate::egress::ambient_proxy_variables());
 
     let mut providers: HashMap<String, Arc<dyn Provider>> = HashMap::new();
     if cfg.providers.enable_mock {
@@ -7831,6 +7834,77 @@ mod gate_tests {
             None,
         );
         assert_eq!(counts, "infos=2 warns=2 leaks=0");
+    }
+
+    /// The egress line and the warning about ignored proxy variables come out
+    /// before `serve` touches the network, so a boot that stops at Postgres (or
+    /// at Valkey) still shows them. Runs in a child because the environment is
+    /// process-wide; the database URL points at a port nothing listens on.
+    #[test]
+    fn ambient_proxy_warning_precedes_postgres() {
+        let envs: Vec<(&str, String)> = AMBIENT_PROXY_NAMES
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    format!("http://envuser:SECRETMARK{name}@envhost.test:3128"),
+                )
+            })
+            .collect();
+        let counts = crate::egress::testing::run_child(
+            "app::gate_tests::ambient_proxy_boot_child",
+            "ambient-boot",
+            &envs,
+            None,
+        );
+        assert_eq!(counts, "postgres=1 infos=1 warns=1 leaks=0");
+    }
+
+    /// Run in a re-executed child only, with every proxy variable set to a
+    /// marker value; without a run id it does nothing.
+    #[tokio::test]
+    #[ignore = "re-executed by the egress tests with a run id"]
+    async fn ambient_proxy_boot_child() {
+        let Ok(run) = std::env::var(crate::egress::testing::CHILD_RUN) else {
+            return;
+        };
+        assert_eq!(run, "ambient-boot", "unknown run");
+        let mut cfg = Config::default();
+        cfg.security.api_key_pepper = "test-pepper-not-the-dev-placeholder".to_owned();
+        cfg.database.url = "postgres://tollgate:tollgate@127.0.0.1:1/tollgate".to_owned();
+        cfg.database.acquire_timeout = Duration::from_secs(2);
+        let captured = Captured::default();
+        let err = {
+            let _guard = captured.install(tracing::Level::INFO);
+            serve(cfg).await.expect_err("no database")
+        };
+        let msg = format!("{err:#}");
+        let postgres = usize::from(msg.contains("connecting to Postgres"));
+        let raw = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let leaks = ["SECRETMARK", "envuser", "envhost.test"]
+            .into_iter()
+            .filter(|leak| raw.contains(leak) || msg.contains(leak))
+            .collect::<Vec<_>>();
+        let lines = captured.lines();
+        let is_egress = |l: &&Value| l["fields"]["proxy_credentials"].is_boolean();
+        let infos = lines
+            .iter()
+            .filter(is_egress)
+            .filter(|l| l["level"] == "INFO" && l["fields"]["egress"] == "direct")
+            .count();
+        let warns = lines
+            .iter()
+            .filter(|l| {
+                l["level"] == "WARN" && l["fields"]["variables"] == AMBIENT_PROXY_NAMES.join(",")
+            })
+            .count();
+        crate::egress::testing::child_done(
+            &run,
+            &format!(
+                "postgres={postgres} infos={infos} warns={warns} leaks={}",
+                leaks.len()
+            ),
+        );
     }
 
     /// Run in a re-executed child only, with every proxy variable set to a
